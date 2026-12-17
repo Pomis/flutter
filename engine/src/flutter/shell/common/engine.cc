@@ -4,6 +4,11 @@
 
 #include "flutter/shell/common/engine.h"
 
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#include <cerrno>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -147,10 +152,22 @@ namespace {
 // A merge-after-launch engine owns a dedicated UI thread until the merge.
 // Keep its pending transfer on that thread and never share it across engines.
 thread_local Engine* pending_handoff = nullptr;
+thread_local int saved_priority = 0;
+thread_local bool boosted = false;
+
+void EndStartupPriority() {
+  if (boosted) {
+    if (setpriority(PRIO_PROCESS, 0, saved_priority) != 0) {
+      FML_LOG(WARNING) << "Could not restore startup UI priority";
+    }
+    boosted = false;
+  }
+}
 }  // namespace
 
 Engine::~Engine() {
   if (pending_handoff == this) {
+    EndStartupPriority();
     pending_handoff = nullptr;
   }
 }
@@ -316,6 +333,13 @@ Engine::RunStatus Engine::Run(RunConfiguration configuration) {
 #if FML_OS_ANDROID && FLUTTER_RELEASE
   if (defer_merge) {
     pending_handoff = this;
+    if (std::find(args.begin(), args.end(), "--boost-startup-ui") !=
+        args.end()) {
+      errno = 0;
+      saved_priority = getpriority(PRIO_PROCESS, 0);
+      boosted = errno == 0 && saved_priority > -8 &&
+                setpriority(PRIO_PROCESS, 0, -8) == 0;
+    }
     // A paused or headless launch may never submit a frame.
     task_runners_.GetUITaskRunner()->PostDelayedTask(
         [engine = GetWeakPtr()] {
@@ -558,6 +582,7 @@ void Engine::OnAllViewsRendered() {
 
 #if FML_OS_ANDROID && FLUTTER_RELEASE
 void Engine::FinishStartupHandoff() {
+  EndStartupPriority();
   pending_handoff = nullptr;
   auto ui = task_runners_.GetUITaskRunner();
   auto platform = task_runners_.GetPlatformTaskRunner();
