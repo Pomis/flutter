@@ -50,24 +50,6 @@ no texture coordinates and `BlendMode.dst`. It keeps up to 32 entries and
 8 MiB of buffer data per rendering context. Recreating an identical
 `ui.Vertices` object every frame misses the cache.
 
-## Measurements from the app
-
-These results come from the Flutter 3.50.0 release build used for the
-experiment on a OnePlus 6 running OpenGL ES. Both builds included line
-batching and clipped shader inputs. Only the mesh cache changed.
-
-| Workload | Raster CPU per frame before | With mesh cache |
-| --- | ---: | ---: |
-| 20,000 vertices reused each frame | 2.92 ms | 1.87 ms |
-| 20,000 vertices recreated each frame | 3.28 ms | 3.17 ms |
-| *Fill up* illustration | 5.41 ms | 4.74 ms |
-| *Verge on* illustration | 5.44 ms | 4.84 ms |
-
-Each value is the median of four runs, with 60 warm-up frames and 300
-measured frames per run. Frame rates stayed near 58–60 fps on the 60 Hz
-display. These numbers measure raster-thread CPU time on that device.
-The current master branch, Metal and Vulkan need separate measurements.
-
 ## Build the fork
 
 The commits on `master` sit on top of [flutter/flutter](https://github.com/flutter/flutter).
