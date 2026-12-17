@@ -80,6 +80,62 @@ bool Vertices::init(Dart_Handle vertices_handle,
   return true;
 }
 
+// Use a fresh, one-point ui.Vertices wrapper to stay compatible with the
+// stock Dart SDK. Only replace its initial payload before the first draw.
+bool Vertices::SetTapered(Dart_Handle shell,
+                          Dart_Handle input,
+                          uint32_t length,
+                          double feather,
+                          uint32_t hatch_count) {
+  UIDartState::ThrowIfUIOperationsProhibited();
+  if (!UIDartState::Current()->IsImpellerEnabled()) {
+    return false;
+  }
+  if (Dart_IsNull(shell)) {
+    return Dart_IsNull(input) && length == 0 &&
+           hatch_count == 0;  // Capability probe.
+  }
+  auto* peer = tonic::DartConverterWrappable::FromDart(shell);
+  if (!peer || &peer->GetDartWrapperInfo() != &dart_wrapper_info_) {
+    return false;
+  }
+  auto& payload = static_cast<Vertices*>(peer)->vertices_;
+  if (!payload || payload.use_count() != 1 || payload->vertex_count() != 1 ||
+      !Dart_IsTypedData(input)) {
+    return false;
+  }
+  tonic::Float64List values(input);
+  if (length > values.num_elements()) {
+    return false;
+  }
+  auto next =
+      DlVertices::MakeTapered(values.data(), length, feather, hatch_count);
+  if (!next) {
+    return false;
+  }
+  payload = std::move(next);
+  return true;
+}
+
+#if defined(__ANDROID__)
+extern "C" __attribute__((visibility(
+    "default"))) bool InternalFlutter_TaperedStrokesV2(Dart_Handle shell,
+                                                       Dart_Handle input,
+                                                       uint32_t length,
+                                                       double feather) {
+  return Vertices::SetTapered(shell, input, length, feather);
+}
+
+extern "C" __attribute__((visibility("default"))) bool
+InternalFlutter_TaperedStrokesV3(Dart_Handle shell,
+                                 Dart_Handle input,
+                                 uint32_t length,
+                                 double feather,
+                                 uint32_t hatch_count) {
+  return Vertices::SetTapered(shell, input, length, feather, hatch_count);
+}
+#endif
+
 void Vertices::dispose() {
   vertices_.reset();
   ClearDartWrapper();

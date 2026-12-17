@@ -154,7 +154,11 @@ bool VerticesSimpleBlendContents::Render(const ContentContext& renderer,
 
     auto options = OptionsFromPassAndEntity(pass, entity);
     options.primitive_type = geometry_result.type;
-    pass.SetPipeline(renderer.GetPorterDuffBlendPipeline(options));
+    FML_DCHECK(!geometry_->UsesPositionColorLayout() ||
+               blend_mode == BlendMode::kDst);
+    pass.SetPipeline(geometry_->UsesPositionColorLayout()
+                         ? renderer.GetPositionColorPipeline(options)
+                         : renderer.GetPorterDuffBlendPipeline(options));
 
     FS::BindTextureSamplerDst(pass, texture, dst_sampler);
 

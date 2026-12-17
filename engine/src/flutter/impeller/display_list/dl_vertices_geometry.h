@@ -34,6 +34,10 @@ class DlVerticesGeometry final : public VerticesGeometry {
   // |Geometry|
   std::optional<Rect> GetCoverage(const Matrix& transform) const override;
 
+  bool UsesPositionColorLayout() const override {
+    return retain_colors_ && vertices_->strokes();
+  }
+
   bool HasVertexColors() const override;
 
   bool HasTextureCoordinates() const override;

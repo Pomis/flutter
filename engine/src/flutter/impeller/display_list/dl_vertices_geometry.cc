@@ -5,12 +5,15 @@
 #include "impeller/display_list/dl_vertices_geometry.h"
 
 #include <array>
+#include <type_traits>
+
 #include "display_list/dl_vertices.h"
 #include "impeller/core/device_buffer.h"
 #include "impeller/core/formats.h"
 #include "impeller/display_list/skia_conversions.h"
 #include "impeller/entity/contents/pipelines.h"
 #include "impeller/geometry/point.h"
+#include "impeller/tessellator/tapered_strokes.h"
 
 namespace impeller {
 
@@ -161,7 +164,7 @@ PrimitiveType DlVerticesGeometry::GetPrimitiveType() const {
 }
 
 bool DlVerticesGeometry::HasVertexColors() const {
-  return vertices_->colors() != nullptr;
+  return vertices_->strokes() || vertices_->colors() != nullptr;
 }
 
 bool DlVerticesGeometry::HasTextureCoordinates() const {
@@ -235,6 +238,80 @@ GeometryResult DlVerticesGeometry::GetPositionUVColorBuffer(
   int vertex_count = vertices_->vertex_count();
   Matrix uv_transform =
       texture_coverage.GetNormalizingTransform() * effect_transform;
+  if (const auto* strokes = vertices_->strokes()) {
+    const bool color_only = UsesPositionColorLayout();
+    const size_t stride =
+        color_only ? sizeof(PositionColorVertex) : sizeof(VS::PerVertexData);
+    const size_t vertex_bytes = strokes->vertex_count * stride;
+    const size_t index_bytes = strokes->index_count * sizeof(uint16_t);
+    const size_t bytes = vertex_bytes + index_bytes;
+    const auto pack = [&](auto* output, uint8_t* ibo) {
+      using Vertex = std::remove_pointer_t<decltype(output)>;
+      return WriteTaperedStrokes(
+          strokes->input(), vertices_->stroke_length(), strokes->feather,
+          strokes->vertex_count, reinterpret_cast<uint16_t*>(ibo),
+          strokes->index_count,
+          [&](uint32_t v, const float* row, uint32_t, uint32_t ink) {
+            const Color core =
+                skia_conversions::ToColor(flutter::DlColor(ink)).Premultiply();
+            const auto vertex = [&](int i, Color color) {
+              const Point p(row[2 * i], row[2 * i + 1]);
+              if constexpr (std::is_same_v<Vertex, PositionColorVertex>) {
+                return Vertex{.vertices = p, .color = color};
+              } else {
+                return Vertex{.vertices = p,
+                              .texture_coords = uv_transform * p,
+                              .color = color};
+              }
+            };
+            output[v] = vertex(0, Color::BlackTransparent());
+            output[v + 1] = vertex(1, core);
+            output[v + 2] = vertex(2, core);
+            output[v + 3] = vertex(3, Color::BlackTransparent());
+          });
+    };
+    const auto write = [&](uint8_t* vbo, uint8_t* ibo) {
+      return color_only ? pack(reinterpret_cast<PositionColorVertex*>(vbo), ibo)
+                        : pack(reinterpret_cast<VS::PerVertexData*>(vbo), ibo);
+    };
+    VertexBuffer buffers;
+    if (color_only && strokes->vertex_count >= 128 &&
+        bytes <= DlMeshCache::kBudget) {
+      buffers = renderer.GetDlMeshCache().FindOrBuild(
+          vertices_, Matrix(), bytes, [&]() -> VertexBuffer {
+            auto allocator = renderer.GetContext()->GetResourceAllocator();
+            auto buffer = allocator->CreateBuffer(
+                {.storage_mode = StorageMode::kHostVisible, .size = bytes});
+            if (!buffer || !buffer->OnGetContents() ||
+                !write(buffer->OnGetContents(),
+                       buffer->OnGetContents() + vertex_bytes)) {
+              return {};
+            }
+            buffer->Flush();
+            return {BufferView(buffer, {0, vertex_bytes}),
+                    BufferView(buffer, {vertex_bytes, index_bytes}),
+                    strokes->index_count, IndexType::k16bit};
+          });
+    }
+    if (!buffers) {
+      // Android uses the same transient arena for vertices and indices.
+      // Reserve once: a nested Emplace would reuse the uncommitted offset.
+      bool ok = false;
+      auto allocation = renderer.GetTransientsDataBuffer().Emplace(
+          bytes,
+          std::max(alignof(PositionColorVertex), alignof(VS::PerVertexData)),
+          [&](uint8_t* data) { ok = write(data, data + vertex_bytes); });
+      if (!ok || !allocation) {
+        return {};
+      }
+      buffers = {allocation.Slice(0, vertex_bytes),
+                 allocation.Slice(vertex_bytes, index_bytes),
+                 strokes->index_count, IndexType::k16bit};
+    }
+    return {.type = PrimitiveType::kTriangle,
+            .vertex_buffer = std::move(buffers),
+            .transform = entity.GetShaderTransform(pass)};
+  }
   bool has_texture_coordinates = HasTextureCoordinates();
   bool has_colors = HasVertexColors();
 

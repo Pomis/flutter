@@ -22,5 +22,36 @@ TEST(BufferViewTest, TakeRaw) {
   EXPECT_EQ(buffer_view.GetBuffer(), buffer);
 }
 
+TEST(BufferViewTest, SlicesRelativeToArenaAndRejectsOversizeRanges) {
+  auto* buffer = reinterpret_cast<DeviceBuffer*>(0xcafebabe);
+  BufferView allocation(buffer, {128, 96});
+  auto indices = allocation.Slice(64, 32);
+  EXPECT_EQ(indices.GetBuffer(), buffer);
+  EXPECT_EQ(indices.GetRange(), Range(192, 32));
+  EXPECT_FALSE(indices.TakeBuffer());
+  EXPECT_FALSE(allocation.Slice(97, 0));
+  EXPECT_FALSE(allocation.Slice(64, 33));
+  EXPECT_FALSE(allocation.Slice(1, static_cast<size_t>(-1)));
+  EXPECT_EQ(allocation.GetRange(), Range(128, 96));
+}
+
+TEST(BufferViewTest, SlicesKeepOneOffAllocationAlive) {
+  auto owner = std::make_shared<int>(0);
+  std::weak_ptr<int> weak = owner;
+  BufferView allocation(
+      std::shared_ptr<const DeviceBuffer>(
+          owner, reinterpret_cast<const DeviceBuffer*>(owner.get())),
+      {0, 96});
+  auto vertices = allocation.Slice(0, 64);
+  auto indices = allocation.Slice(64, 32);
+  owner.reset();
+  allocation = {};
+  EXPECT_FALSE(weak.expired());
+  vertices = {};
+  EXPECT_FALSE(weak.expired());
+  indices = {};
+  EXPECT_TRUE(weak.expired());
+}
+
 }  // namespace testing
 }  // namespace impeller

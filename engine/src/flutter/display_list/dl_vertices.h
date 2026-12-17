@@ -66,7 +66,7 @@ enum class DlVertexMode {
 /// color even if the DlVertexMode or indices specify that it contributes
 /// to more than one output triangle.
 ///
-class DlVertices {
+class alignas(double) DlVertices {
  public:
   /// @brief     A utility class to build up a |DlVertices| object
   ///            one set of data at a time.
@@ -188,6 +188,26 @@ class DlVertices {
                                           const uint16_t indices[] = nullptr,
                                           const DlRect* bounds = nullptr);
 
+  // Impeller-only packed batches own their input until the last display
+  // list releases it. The ordinary point/color/index arrays remain empty.
+  struct TaperedStrokes {
+    double feather;
+    uint32_t vertex_count;
+    uint32_t index_count;
+    const double* input() const {
+      return reinterpret_cast<const double*>(this + 1);
+    }
+  };
+  static std::shared_ptr<DlVertices> MakeTapered(const double* input,
+                                                 uint32_t length,
+                                                 double feather,
+                                                 uint32_t hatch_count = 0);
+  uint32_t stroke_length() const { return stroke_length_; }
+  const TaperedStrokes* strokes() const {
+    return stroke_length_ ? reinterpret_cast<const TaperedStrokes*>(this + 1)
+                          : nullptr;
+  }
+
   /// Returns the size of the object including all of the inlined data.
   size_t size() const;
 
@@ -266,6 +286,7 @@ class DlVertices {
   size_t colors_offset_;
 
   int index_count_;
+  uint32_t stroke_length_ = 0;
   size_t indices_offset_;
 
   DlRect bounds_;

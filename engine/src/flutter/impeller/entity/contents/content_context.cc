@@ -4,6 +4,8 @@
 
 #include "impeller/entity/contents/content_context.h"
 
+#include <array>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -18,6 +20,7 @@
 #include "impeller/entity/contents/pipelines.h"
 #include "impeller/entity/contents/text_shadow_cache.h"
 #include "impeller/entity/entity.h"
+#include "impeller/entity/geometry/vertices_geometry.h"
 #include "impeller/entity/render_target_cache.h"
 #include "impeller/renderer/command_buffer.h"
 #include "impeller/renderer/pipeline.h"
@@ -32,6 +35,33 @@
 namespace impeller {
 
 namespace {
+
+// kDst vertices bind an empty texture and ignore the sampled color. Reuse
+// its shader by aliasing the unused UV attribute to red and green. These
+// channels stay in [0, 1] even for positions outside the mediump range.
+struct PositionColorVertexShader : PorterDuffBlendVertexShader {
+  static_assert(kInputVertices.offset ==
+                offsetof(PositionColorVertex, vertices));
+  static_assert(kInputTextureCoords.vec_size == 2 && kInputColor.vec_size == 4);
+  static constexpr auto kColor = [] {
+    auto slot = kInputColor;
+    slot.offset = offsetof(PositionColorVertex, color);
+    return slot;
+  }();
+  static constexpr auto kUV = [] {
+    auto slot = kInputTextureCoords;
+    slot.offset = offsetof(PositionColorVertex, color);
+    return slot;
+  }();
+  static constexpr std::array kAllShaderStageInputs = {&kInputVertices, &kColor,
+                                                       &kUV};
+  static constexpr auto kLayout =
+      ShaderStageBufferLayout{sizeof(PositionColorVertex), 0u};
+  static constexpr std::array kInterleavedBufferLayout = {&kLayout};
+};
+using PositionColorPipeline =
+    RenderPipelineHandle<PositionColorVertexShader,
+                         PorterDuffBlendFragmentShader>;
 
 /// A generic version of `Variants` which mostly exists to reduce code size.
 class GenericVariants {
@@ -277,6 +307,7 @@ struct ContentContext::Pipelines {
   Variants<LinearGradientUniformFillPipeline> linear_gradient_uniform_fill;
   Variants<LinearToSrgbFilterPipeline> linear_to_srgb_filter;
   Variants<MorphologyFilterPipeline> morphology_filter;
+  Variants<PositionColorPipeline> position_color;
   Variants<PorterDuffBlendPipeline> porter_duff_blend;
   Variants<RadialGradientFillPipeline> radial_gradient_fill;
   Variants<RadialGradientSSBOFillPipeline> radial_gradient_ssbo_fill;
@@ -1257,6 +1288,20 @@ PipelineRef ContentContext::GetUberSDFSSBOPipeline(
 PipelineRef ContentContext::GetComplexRSEPipeline(
     ContentContextOptions opts) const {
   return GetPipeline(this, pipelines_->complex_rse, opts);
+}
+
+PipelineRef ContentContext::GetPositionColorPipeline(
+    ContentContextOptions opts) const {
+  auto& variants = pipelines_->position_color;
+  if (variants.GetPipelineCount() == 0) {
+    const auto supports_decal = static_cast<Scalar>(
+        context_->GetCapabilities()->SupportsDecalSamplerAddressMode());
+    variants.CreateDefault(*context_, opts, {supports_decal});
+    if (variants.GetPipelineCount() == 0) {
+      return {};
+    }
+  }
+  return GetPipeline(this, variants, opts);
 }
 
 PipelineRef ContentContext::GetPorterDuffBlendPipeline(

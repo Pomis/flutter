@@ -203,6 +203,7 @@ class ContentContext {
   PipelineRef GetLinearGradientUniformFillPipeline(ContentContextOptions opts) const;
   PipelineRef GetLinearToSrgbFilterPipeline(ContentContextOptions opts) const;
   PipelineRef GetMorphologyFilterPipeline(ContentContextOptions opts) const;
+  PipelineRef GetPositionColorPipeline(ContentContextOptions opts) const;
   PipelineRef GetPorterDuffBlendPipeline(ContentContextOptions opts) const;
   PipelineRef GetRadialGradientFillPipeline(ContentContextOptions opts) const;
   PipelineRef GetRadialGradientSSBOFillPipeline(ContentContextOptions opts) const;

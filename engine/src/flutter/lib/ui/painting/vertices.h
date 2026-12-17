@@ -28,6 +28,11 @@ class Vertices : public RefCountedDartWrappable<Vertices> {
 
   const std::shared_ptr<DlVertices>& vertices() const { return vertices_; }
 
+  static bool SetTapered(Dart_Handle shell,
+                         Dart_Handle input,
+                         uint32_t length,
+                         double feather,
+                         uint32_t hatch_count = 0);
   void dispose();
 
  private:

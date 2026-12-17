@@ -6,8 +6,16 @@
 #define FLUTTER_IMPELLER_ENTITY_GEOMETRY_VERTICES_GEOMETRY_H_
 
 #include "impeller/entity/geometry/geometry.h"
+#include "impeller/geometry/vector.h"
 
 namespace impeller {
+
+// Tapered strokes drawn with kDst only consume position and premultiplied RGBA.
+struct PositionColorVertex {
+  Point vertices;
+  Vector4 color;
+};
+static_assert(sizeof(PositionColorVertex) == 24);
 
 /// @brief A geometry that is created from a vertices object.
 class VerticesGeometry : public Geometry {
@@ -24,6 +32,9 @@ class VerticesGeometry : public Geometry {
   virtual bool HasTextureCoordinates() const = 0;
 
   virtual std::optional<Rect> GetTextureCoordinateCoverage() const = 0;
+
+  // The buffer writer and the pipeline must agree on the vertex stride.
+  virtual bool UsesPositionColorLayout() const { return false; }
 };
 
 }  // namespace impeller

@@ -26,6 +26,17 @@ struct BufferView {
 
   Range GetRange() const { return range_; }
 
+  // Keep the original ownership model for both arena views and one-off
+  // allocations. Offsets are relative to this view, not the device buffer.
+  [[nodiscard]] BufferView Slice(size_t offset, size_t length) const {
+    if (offset > range_.length || length > range_.length - offset) {
+      return {};
+    }
+    BufferView result = *this;
+    result.range_ = {range_.offset + offset, length};
+    return result;
+  }
+
   const DeviceBuffer* GetBuffer() const;
 
   std::shared_ptr<const DeviceBuffer> TakeBuffer();

@@ -21,7 +21,10 @@
 #include "impeller/geometry/geometry_asserts.h"
 #include "impeller/playground/playground.h"
 #include "impeller/playground/widgets.h"
+#include "impeller/renderer/pipeline.h"
+#include "impeller/renderer/pipeline_descriptor.h"
 #include "impeller/renderer/render_target.h"
+#include "impeller/renderer/vertex_descriptor.h"
 #include "impeller/typographer/backends/skia/typographer_context_skia.h"
 #include "third_party/abseil-cpp/absl/status/status_matchers.h"
 
@@ -363,6 +366,43 @@ TEST_P(AiksTest, BackdropCountDownWithNestedSaveLayers) {
 
   canvas->Restore();
   EXPECT_TRUE(canvas->RequiresReadback());
+}
+
+TEST_P(AiksTest, TaperedStrokeLayoutIsIsolatedFromTexturedVertices) {
+  ContentContext& context = GetContentContext();
+  const double input[] = {2, 0, 0, 0.1, 0xff123456, 10, 10, 2, 0xffabcdef};
+  auto strokes = flutter::DlVertices::MakeTapered(input, 9, 0.5);
+  ASSERT_TRUE(strokes);
+  const flutter::DlPoint points[] = {{0, 0}, {0, 1}, {1, 0}};
+  auto ordinary = flutter::DlVertices::Make(flutter::DlVertexMode::kTriangles,
+                                            3, points, points, nullptr);
+  ASSERT_TRUE(ordinary);
+  EXPECT_TRUE(
+      DlVerticesGeometry(strokes, context, true).UsesPositionColorLayout());
+  EXPECT_FALSE(
+      DlVerticesGeometry(strokes, context, false).UsesPositionColorLayout());
+  EXPECT_FALSE(
+      DlVerticesGeometry(ordinary, context, true).UsesPositionColorLayout());
+
+  ContentContextOptions options{
+      .color_attachment_pixel_format =
+          context.GetDeviceCapabilities().GetDefaultColorFormat()};
+  const auto compact = context.GetPositionColorPipeline(options);
+  const auto regular = context.GetPorterDuffBlendPipeline(options);
+  ASSERT_TRUE(compact);
+  ASSERT_TRUE(regular);
+  const auto& desc = compact->GetDescriptor().GetVertexDescriptor();
+  const auto& full = regular->GetDescriptor().GetVertexDescriptor();
+  ASSERT_TRUE(desc);
+  ASSERT_TRUE(full);
+  ASSERT_EQ(desc->GetStageLayouts().size(), 1u);
+  ASSERT_EQ(full->GetStageLayouts().size(), 1u);
+  EXPECT_EQ(desc->GetStageLayouts()[0].stride, sizeof(PositionColorVertex));
+  EXPECT_EQ(full->GetStageLayouts()[0].stride, 32u);
+  ASSERT_EQ(desc->GetStageInputs().size(), 3u);
+  for (const auto& input : desc->GetStageInputs()) {
+    EXPECT_EQ(input.offset, input.location == 0 ? 0u : sizeof(Point));
+  }
 }
 
 TEST_P(AiksTest, DrawVerticesLinearGradientWithEmptySize) {

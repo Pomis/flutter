@@ -7,6 +7,9 @@
 {
   global:
     JNI_OnLoad;
+    InternalFlutter_TaperedStrokesV1;
+    InternalFlutter_TaperedStrokesV2;
+    InternalFlutter_TaperedStrokesV3;
     _binary_icudtl_dat_start;
     _binary_icudtl_dat_size;
     InternalFlutterGpu*;

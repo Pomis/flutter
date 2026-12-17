@@ -8,6 +8,8 @@ impeller_component("tessellator") {
   sources = [
     "path_tessellator.cc",
     "path_tessellator.h",
+    "tapered_strokes.cc",
+    "tapered_strokes.h",
     "tessellator.cc",
     "tessellator.h",
   ]
@@ -67,13 +69,16 @@ impeller_component("tessellator_unittests") {
   testonly = true
   sources = [
     "path_tessellator_unittests.cc",
+    "tapered_strokes_unittests.cc",
     "tessellator_playground_unittests.cc",
     "tessellator_unittests.cc",
   ]
   deps = [
+    ":tessellator",
     ":tessellator_libtess",
     "../geometry:geometry_asserts",
     "../playground:playground_test",
+    "//flutter/display_list",
     "//flutter/testing:testing_lib",
   ]
 }
