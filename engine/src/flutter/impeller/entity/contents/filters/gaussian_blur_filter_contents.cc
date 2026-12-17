@@ -464,6 +464,43 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
   }
 }
 
+// When the requested area touches a texture edge, the pre-crop above
+// cannot supply all the blur padding. Retain the original padded UVs
+// (including samples outside [0,1]) and trim only whole output texels.
+// The sampler still implements the original tile mode at the boundary.
+void TrimPaddedGrid(DownsamplePassArgs& args, const Rect& hint) {
+  if (!args.transform.IsTranslationOnly() || args.uv_bounds.has_value() ||
+      args.subpass_size.IsEmpty() || !hint.IsFinite()) {
+    return;
+  }
+  const Vector2 origin(args.transform.m[12], args.transform.m[13]);
+  const Vector2 scale = args.effective_scalar;
+  const auto size = args.subpass_size;
+  const auto lt = (hint.GetLeftTop() - origin) * scale;
+  const auto rb = (hint.GetRightBottom() - origin) * scale;
+  // Leave one extra texel for linear reconstruction and radius rounding.
+  const Scalar x0 = std::max(0.f, std::floor(lt.x) - 1.f);
+  const Scalar y0 = std::max(0.f, std::floor(lt.y) - 1.f);
+  const Scalar x1 = std::min<Scalar>(size.width, std::ceil(rb.x) + 1.f);
+  const Scalar y1 = std::min<Scalar>(size.height, std::ceil(rb.y) + 1.f);
+  if (x1 <= x0 || y1 <= y0 ||
+      (x1 - x0 == size.width && y1 - y0 == size.height)) {
+    return;
+  }
+  const Quad& uv = args.uvs;
+  if (uv[0].y != uv[1].y || uv[2].y != uv[3].y || uv[0].x != uv[2].x ||
+      uv[1].x != uv[3].x) {
+    return;
+  }
+  const Vector2 step = (uv[3] - uv[0]) / Vector2(size);
+  const Point start = uv[0] + Vector2(x0, y0) * step;
+  const Point end = uv[3] - Vector2(size.width - x1, size.height - y1) * step;
+  args.uvs = {start, Point(end.x, start.y), Point(start.x, end.y), end};
+  args.transform =
+      args.transform * Matrix::MakeTranslation(Vector2(x0, y0) / scale);
+  args.subpass_size = ISize(x1 - x0, y1 - y0);
+}
+
 /// Makes a subpass that will render the scaled down input and add the
 /// transparent gutter required for the blur halo.
 absl::StatusOr<RenderTarget> MakeDownsampleSubpass(
@@ -929,6 +966,14 @@ std::optional<Entity> GaussianBlurFilterContents::RenderFilter(
     return result;
   }
 
+  auto& cache = renderer.GetGlassCache();
+  bool retain = cache.active && g_blur_keeps_whole_input_grid && !bounds_ &&
+                mask_blur_style_ == BlurStyle::kNormal && coverage_hint;
+  if (retain && cache.snapshot && cache.transform == entity.GetTransform() &&
+      cache.effect == effect_transform && cache.hint == coverage_hint) {
+    return Entity::FromSnapshot(*cache.snapshot, entity.GetBlendMode());
+  }
+
   // Note: The code below uses three different command buffers when it would be
   // possible to combine the operations into a single buffer. From testing and
   // user bug reports (see https://github.com/flutter/flutter/issues/154046 ),
@@ -944,6 +989,12 @@ std::optional<Entity> GaussianBlurFilterContents::RenderFilter(
   DownsamplePassArgs downsample_pass_args = CalculateDownsamplePassArgs(
       blur_info.scaled_sigma, blur_info.padding, input_snapshot.value(),
       source_expanded_coverage_hint, source_bounds, inputs[0], snapshot_entity);
+
+  if (g_blur_keeps_whole_input_grid && !bounds_.has_value() &&
+      source_expanded_coverage_hint.has_value() &&
+      mask_blur_style_ == BlurStyle::kNormal) {
+    TrimPaddedGrid(downsample_pass_args, *source_expanded_coverage_hint);
+  }
 
   absl::StatusOr<RenderTarget> pass1_out = MakeDownsampleSubpass(
       renderer, command_buffer_1, input_snapshot->texture,
@@ -994,6 +1045,27 @@ std::optional<Entity> GaussianBlurFilterContents::RenderFilter(
                                ? std::optional<RenderTarget>(pass1_out.value())
                                : std::optional<RenderTarget>(std::nullopt);
 
+  if (retain) {
+    // A frame-pool texture can be overwritten by unrelated draws next frame.
+    // Allocate just the final pass outside that pool, after a repeated input.
+    const auto size = pass2_out.value().GetRenderTargetSize();
+    retain =
+        size.width * size.height <= 256 * 1024 &&
+        blur_info.scaled_sigma.x * downsample_pass_args.effective_scalar.x >=
+            kEhCloseEnough;
+    if (retain) {
+      auto context = renderer.GetContext();
+      RenderTargetAllocator allocator(context->GetResourceAllocator());
+      auto target = allocator.CreateOffscreen(
+          *context, size, 1, "Retained glass",
+          RenderTarget::kDefaultColorAttachmentConfig, std::nullopt);
+      retain = target.IsValid();
+      if (retain) {
+        pass3_destination = std::move(target);
+      }
+    }
+  }
+
   absl::StatusOr<RenderTarget> pass3_out = MakeBlurSubpass(
       renderer, command_buffer_3, /*input_pass=*/pass2_out.value(),
       input_snapshot->sampler_descriptor,
@@ -1031,18 +1103,25 @@ std::optional<Entity> GaussianBlurFilterContents::RenderFilter(
   SamplerDescriptor sampler_desc = MakeSamplerDescriptor(
       MinMagFilter::kLinear, SamplerAddressMode::kClampToEdge);
 
-  Entity blur_output_entity = Entity::FromSnapshot(
-      Snapshot{.texture = pass3_out.value().GetRenderTargetTexture(),
-               .transform =
-                   entity.GetTransform() *                                   //
+  Snapshot result{
+      .texture = pass3_out.value().GetRenderTargetTexture(),
+      .transform = entity.GetTransform() *                                   //
                    Matrix::MakeScale(1.f / blur_info.source_space_scalar) *  //
                    Matrix::MakeTranslation(-1 * blur_info.source_space_offset) *
                    downsample_pass_args.transform *  //
                    Matrix::MakeScale(1 / downsample_pass_args.effective_scalar),
-               .sampler_descriptor = sampler_desc,
-               .opacity = input_snapshot->opacity,
-               .needs_rasterization_for_runtime_effects = true},
-      entity.GetBlendMode());
+      .sampler_descriptor = sampler_desc,
+      .opacity = input_snapshot->opacity,
+      .needs_rasterization_for_runtime_effects = true};
+  if (retain && pass3_out.value().GetRenderTargetTexture() ==
+                    pass3_destination->GetRenderTargetTexture()) {
+    cache.snapshot = result;
+    cache.transform = entity.GetTransform();
+    cache.effect = effect_transform;
+    cache.hint = coverage_hint;
+  }
+  Entity blur_output_entity =
+      Entity::FromSnapshot(result, entity.GetBlendMode());
 
   return ApplyBlurStyle(mask_blur_style_, entity, inputs[0],
                         input_snapshot.value(), std::move(blur_output_entity),

@@ -161,6 +161,7 @@ enum class DisplayListOpCategory {
   kMaxCategory = kInvalidCategory,
 };
 
+class DlImageFilter;
 class DlOpReceiver;
 class DisplayListBuilder;
 
@@ -297,6 +298,14 @@ class DisplayList : public SkRefCnt {
 
   bool has_rtree() const { return rtree_ != nullptr; }
   sk_sp<const DlRTree> rtree() const { return rtree_; }
+
+  // Compare a single ungrouped backdrop's drawing prefix, stopping before
+  // its children. The caller must separately check the target and cull rect.
+  using BackdropMatcher = bool (*)(const DlImageFilter*, const DlImageFilter*);
+  bool MatchesBackdropInput(const DisplayList& old,
+                            BackdropMatcher matches,
+                            const DlImageFilter*& selected,
+                            unsigned depth = 0) const;
 
   bool Equals(const DisplayList* other) const;
   bool Equals(const DisplayList& other) const { return Equals(&other); }

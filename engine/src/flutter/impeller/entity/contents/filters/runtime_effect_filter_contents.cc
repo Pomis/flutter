@@ -47,6 +47,34 @@ bool WantsClippedInput(const std::shared_ptr<std::vector<uint8_t>>& uniforms) {
          marker[1] == kClippedInputSentinel;
 }
 
+// A second, independent opt-in. The shader can consume the native blur
+// texture with linear sampling, and account for its texel size in local
+// coordinates. Older engines leave this pair untouched (one pixel per texel).
+constexpr float kDirectInputSentinel = -2.0e9f;
+
+bool CanSampleDirectly(const std::vector<uint8_t>& uniforms,
+                       const Snapshot& input,
+                       const Rect& input_bounds,
+                       const Rect& output) {
+  if (uniforms.size() < 6 * sizeof(float)) {
+    return false;
+  }
+  float marker[2];
+  memcpy(marker, uniforms.data() + 4 * sizeof(float), sizeof(marker));
+  const auto& t = input.transform;
+  const auto& sampler = input.sampler_descriptor;
+  return marker[0] == kDirectInputSentinel &&
+         marker[1] == kDirectInputSentinel &&
+         input.needs_rasterization_for_runtime_effects &&
+         input.opacity == 1.0f && t.IsFinite() && t.IsTranslationScaleOnly() &&
+         t.m[0] >= 1.0f && t.m[5] >= 1.0f &&
+         sampler.min_filter == MinMagFilter::kLinear &&
+         sampler.mag_filter == MinMagFilter::kLinear &&
+         sampler.width_address_mode == SamplerAddressMode::kClampToEdge &&
+         sampler.height_address_mode == SamplerAddressMode::kClampToEdge &&
+         !output.IsEmpty() && input_bounds.Contains(output);
+}
+
 }  // namespace
 
 void RuntimeEffectFilterContents::SetRuntimeStage(
@@ -118,7 +146,10 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
   // `ComposeBackdropRuntimeOuterBlurInner`.
   const Vector2 entity_offset =
       Vector2(entity.GetTransform().m[12], entity.GetTransform().m[13]);
-  if (input_snapshot->ShouldRasterizeForRuntimeEffects()) {
+  const bool direct_input =
+      clipped_input && CanSampleDirectly(*uniforms_, *input_snapshot,
+                                         *maybe_input_coverage, *coverage_hint);
+  if (!direct_input && input_snapshot->ShouldRasterizeForRuntimeEffects()) {
     Matrix inverse = input_snapshot->transform.Invert();
     Quad quad = inverse.Transform(Quad{
         coverage.GetLeftTop(),     //
@@ -232,6 +263,15 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
     // A copy: the opt-in marker in the shared uniforms must survive for the
     // next frame. An input that was not rasterized again starts at zero.
     uniforms = std::make_shared<std::vector<uint8_t>>(*uniforms_);
+    if (direct_input) {
+      // Render the effect at the destination resolution. Its local fragment
+      // coordinates are now in texels of the input, including for dot lookups.
+      texture_input_copy[0].sampler_descriptor =
+          input_snapshot->sampler_descriptor;
+      float scale[2] = {input_snapshot->transform.m[0],
+                        input_snapshot->transform.m[5]};
+      memcpy(uniforms->data() + 4 * sizeof(float), scale, sizeof(scale));
+    }
     if (!clipped_input_written) {
       // Not rasterized again: the shader runs over the input snapshot as it
       // is, whose texture may start inside the clip.

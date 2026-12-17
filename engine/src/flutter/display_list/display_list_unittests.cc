@@ -729,6 +729,57 @@ TEST_F(DisplayListTest, SingleOpSizes) {
   }
 }
 
+TEST_F(DisplayListTest, BackdropInputStopsBeforeForeground) {
+  const auto bounds = DlRect::MakeWH(64, 64);
+  auto scene = [&](DlColor background, DlColor foreground, float dx,
+                   float sigma, std::optional<int64_t> group = std::nullopt) {
+    DisplayListBuilder picture(bounds);
+    picture.DrawRect(bounds, DlPaint().setColor(background));
+    DisplayListBuilder builder(bounds);
+    builder.Translate(dx, 0);
+    builder.DrawDisplayList(picture.Build());
+    DlBlurImageFilter blur(sigma, sigma, DlTileMode::kClamp);
+    builder.SaveLayer(bounds, nullptr, &blur, group);
+    builder.DrawRect(bounds, DlPaint().setColor(foreground));
+    builder.Restore();
+    return builder.Build();
+  };
+  auto blue = DlColor::kBlue();
+  auto red = DlColor::kRed();
+  auto reference = scene(blue, red, 0, 7);
+  auto matches = [&](const sk_sp<DisplayList>& list) {
+    const DlImageFilter* selected = nullptr;
+    auto same = [](const DlImageFilter* a, const DlImageFilter* b) {
+      return *a == *b;
+    };
+    return list->MatchesBackdropInput(*reference, same, selected) && selected;
+  };
+  EXPECT_TRUE(matches(scene(blue, blue, 0, 7)));
+  EXPECT_FALSE(matches(scene(red, red, 0, 7)));
+  EXPECT_FALSE(matches(scene(blue, red, 1, 7)));
+  EXPECT_FALSE(matches(scene(blue, red, 0, 4)));
+  EXPECT_FALSE(matches(scene(blue, red, 0, 7, 42)));
+  EXPECT_FALSE(matches(DisplayListBuilder(bounds).Build()));
+}
+
+#if defined(SINK_IN_GLASS_RESOLVE) && SINK_IN_GLASS_RESOLVE
+TEST_F(DisplayListTest, RetainedBackdropRejectsRootDraws) {
+  const auto bounds = DlRect::MakeWH(64, 64);
+  DisplayListBuilder builder(bounds);
+  builder.DrawRect(bounds, DlPaint());
+  DlBlurImageFilter blur(7, 7, DlTileMode::kClamp);
+  builder.SaveLayer(bounds, nullptr, &blur);
+  builder.DrawRect(bounds, DlPaint());
+  builder.Restore();
+  auto scene = builder.Build();
+  const DlImageFilter* selected = nullptr;
+  auto same = [](const DlImageFilter* a, const DlImageFilter* b) {
+    return *a == *b;
+  };
+  EXPECT_FALSE(scene->MatchesBackdropInput(*scene, same, selected));
+}
+#endif
+
 TEST_F(DisplayListTest, SingleOpDisplayListsNotEqualEmpty) {
   sk_sp<DisplayList> empty = DisplayListBuilder().Build();
   for (auto& group : allGroups) {

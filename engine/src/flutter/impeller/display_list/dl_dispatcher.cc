@@ -12,6 +12,9 @@
 
 #include "display_list/dl_sampling_options.h"
 #include "display_list/effects/dl_image_filter.h"
+#include "flutter/display_list/effects/image_filters/dl_blur_image_filter.h"
+#include "flutter/display_list/effects/image_filters/dl_compose_image_filter.h"
+#include "flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h"
 #include "flutter/fml/logging.h"
 #include "fml/closure.h"
 #include "impeller/base/validation.h"
@@ -326,6 +329,13 @@ void DlDispatcherBase::saveLayer(const DlRect& bounds,
     impeller_bounds = bounds;
   }
 
+  auto* cache = backdrop ? &GetContentContext().GetGlassCache() : nullptr;
+  if (cache) {
+    cache->active = cache->selected == backdrop;
+    if (cache->active) {
+      cache->skip_pictures = false;
+    }
+  }
   GetCanvas().SaveLayer(
       paint, impeller_bounds, backdrop, promise, total_content_depth,
       // Unbounded content can still have user specified bounds that require a
@@ -333,6 +343,9 @@ void DlDispatcherBase::saveLayer(const DlRect& bounds,
       options.can_distribute_opacity() && !options.content_is_unbounded(),
       backdrop_id  //
   );
+  if (cache) {
+    cache->active = false;
+  }
 }
 
 // |flutter::DlOpReceiver|
@@ -779,6 +792,14 @@ void DlDispatcherBase::drawDisplayList(
     DlScalar opacity) {
   AUTO_DEPTH_WATCHER(display_list->total_depth());
 
+  if (GlassCache::kRetainBackground &&
+      GetContentContext().GetGlassCache().skip_pictures) {
+    // Advance the clip depth exactly as a completed picture would.
+    GetCanvas().Save(display_list->total_depth());
+    GetCanvas().Restore();
+    return;
+  }
+
   // Save all values that must remain untouched after the operation.
   Paint saved_paint = paint_;
   Matrix saved_initial_matrix = initial_matrix_;
@@ -924,6 +945,16 @@ static bool RequiresReadbackForBlends(
     flutter::DlBlendMode max_root_blend_mode) {
   return !renderer.GetDeviceCapabilities().SupportsFramebufferFetch() &&
          max_root_blend_mode > Entity::kLastPipelineBlendMode;
+}
+
+static bool CanRetainBackground(const ContentContext& context,
+                                const flutter::DisplayList& list) {
+  // Without framebuffer fetch a later advanced blend may recycle the
+  // original resolve, even after the backdrop has been drawn.
+  const auto& caps = context.GetDeviceCapabilities();
+  return caps.SupportsFramebufferFetch() ||
+         (caps.SupportsOffscreenMSAA() && !caps.SupportsReadFromResolve() &&
+          list.max_root_blend_mode() <= Entity::kLastPipelineBlendMode);
 }
 
 absl::StatusOr<CanvasDlDispatcher> CanvasDlDispatcher::Create(
@@ -1393,6 +1424,32 @@ std::shared_ptr<Texture> DisplayListToTexture(
                               target_pixel_format);
 }
 
+namespace {
+bool MatchesGlass(const flutter::DlImageFilter* current_filter,
+                  const flutter::DlImageFilter* previous_filter) {
+  auto current = current_filter->asCompose();
+  auto previous = previous_filter->asCompose();
+  if (!current || !previous || !current->outer() || !current->inner() ||
+      !previous->inner()) {
+    return false;
+  }
+  const auto* shader = current->outer()->asRuntimeEffectFilter();
+  const auto* blur = current->inner()->asBlur();
+  const auto* prior = previous->inner()->asBlur();
+  if (!shader || !blur || !prior || blur->bounds() || prior->bounds() ||
+      blur->sigma_x() != prior->sigma_x() ||
+      blur->sigma_y() != prior->sigma_y() ||
+      blur->tile_mode() != prior->tile_mode()) {
+    return false;
+  }
+  const auto& uniforms = shader->uniform_data();
+  constexpr float markers[] = {-1.0e9f, -1.0e9f, -2.0e9f, -2.0e9f};
+  return uniforms && uniforms->size() >= 6 * sizeof(float) &&
+         memcmp(uniforms->data() + 2 * sizeof(float), markers,
+                sizeof(markers)) == 0;
+}
+}  // namespace
+
 bool RenderToTarget(ContentContext& context,
                     const RenderTarget& render_target,
                     const sk_sp<flutter::DisplayList>& display_list,
@@ -1415,23 +1472,37 @@ bool RenderToTarget(ContentContext& context,
     context.GetLazyGlyphAtlas()->ResetTextFrames();
   });
 
+  const auto& [data, count] = collector.TakeBackdropData();
+  auto& cache = context.GetGlassCache();
+  cache.Begin(display_list, render_target, cull_rect,
+              is_onscreen && reset_host_buffer && count == 1 &&
+                  (!GlassCache::kRetainBackground ||
+                   CanRetainBackground(context, *display_list)),
+              MatchesGlass);
+  const bool direct =
+      cache.reuse && context.GetDeviceCapabilities().SupportsFramebufferFetch();
   absl::StatusOr<impeller::CanvasDlDispatcher> impeller_dispatcher =
       impeller::CanvasDlDispatcher::Create(
-          context,                                   //
-          render_target,                             //
-          /*is_onscreen=*/is_onscreen,               //
-          display_list->root_has_backdrop_filter(),  //
-          display_list->max_root_blend_mode(),       //
-          IRect32::RoundOut(cull_rect)               //
+          context,                                              //
+          render_target,                                        //
+          /*is_onscreen=*/is_onscreen,                          //
+          display_list->root_has_backdrop_filter() && !direct,  //
+          display_list->max_root_blend_mode(),                  //
+          IRect32::RoundOut(cull_rect)                          //
       );
   if (!impeller_dispatcher.ok()) {
+    cache = {};
     VALIDATION_LOG << impeller_dispatcher.status().message();
     return false;
   }
-  const auto& [data, count] = collector.TakeBackdropData();
   impeller_dispatcher->SetBackdropData(data, count);
-
   display_list->Dispatch(*impeller_dispatcher, cull_rect);
+  if (GlassCache::kRetainBackground && cache.selected &&
+      (!cache.snapshot || !cache.resolved)) {
+    cache = {};
+  }
+  cache.selected = nullptr;
+  cache.reuse = cache.skip_pictures = false;
   impeller_dispatcher->FinishRecording();
 
   return true;

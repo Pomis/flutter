@@ -192,7 +192,8 @@ static const constexpr RenderTarget::AttachmentConfig kDefaultStencilConfig =
 static absl::StatusOr<std::unique_ptr<EntityPassTarget>> CreateRenderTarget(
     ContentContext& renderer,
     ISize size,
-    const Color& clear_color) {
+    const Color& clear_color,
+    bool retain = false) {
   const std::shared_ptr<Context>& context = renderer.GetContext();
 
   /// All of the load/store actions are managed by `InlinePassContext` when
@@ -200,9 +201,14 @@ static absl::StatusOr<std::unique_ptr<EntityPassTarget>> CreateRenderTarget(
   /// What's important is the `StorageMode` of the textures, which cannot be
   /// changed for the lifetime of the textures.
 
+  // The framebuffer pool can hand out the same allocation next frame.
+  // Keep the admission frame's resolve independent, without a GPU copy.
+  auto allocator = retain ? std::make_shared<RenderTargetAllocator>(
+                                context->GetResourceAllocator())
+                          : renderer.GetRenderTargetCache();
   RenderTarget target;
   if (context->GetCapabilities()->SupportsOffscreenMSAA()) {
-    target = renderer.GetRenderTargetCache()->CreateOffscreenMSAA(
+    target = allocator->CreateOffscreenMSAA(
         /*context=*/*context,
         /*size=*/size,
         /*mip_count=*/1,
@@ -216,7 +222,7 @@ static absl::StatusOr<std::unique_ptr<EntityPassTarget>> CreateRenderTarget(
             .clear_color = clear_color},
         /*stencil_attachment_config=*/kDefaultStencilConfig);
   } else {
-    target = renderer.GetRenderTargetCache()->CreateOffscreen(
+    target = allocator->CreateOffscreen(
         *context,  // context
         size,      // size
         /*mip_count=*/1,
@@ -1757,6 +1763,24 @@ void Canvas::DrawAtlas(const std::shared_ptr<AtlasContents>& atlas_contents,
 /// Compositor Functionality
 /////////////////////////////////////////
 
+static bool DrawResolvedBackdrop(
+    ContentContext& renderer,
+    RenderPass& pass,
+    const std::shared_ptr<Texture>& input_texture) {
+  Rect size_rect = Rect::MakeSize(input_texture->GetSize());
+  auto msaa_backdrop_contents = TextureContents::MakeRect(size_rect);
+  msaa_backdrop_contents->SetStencilEnabled(false);
+  msaa_backdrop_contents->SetLabel("MSAA backdrop");
+  msaa_backdrop_contents->SetSourceRect(size_rect);
+  msaa_backdrop_contents->SetTexture(input_texture);
+
+  Entity msaa_backdrop_entity;
+  msaa_backdrop_entity.SetContents(std::move(msaa_backdrop_contents));
+  msaa_backdrop_entity.SetBlendMode(BlendMode::kSrc);
+  msaa_backdrop_entity.SetClipDepth(std::numeric_limits<uint32_t>::max());
+  return msaa_backdrop_entity.Render(renderer, pass);
+}
+
 absl::Status Canvas::SetupRenderPass() {
   if (!render_target_.IsValid()) {
     return absl::InvalidArgumentError(
@@ -1795,11 +1819,23 @@ absl::Status Canvas::SetupRenderPass() {
   // isn't supported by onscreen textures. To support this, we immediately begin
   // a second save layer with the same dimensions as the onscreen. When
   // rendering is completed, we must blit this saveLayer to the onscreen.
+  auto& glass = renderer_.GetGlassCache();
   if (requires_readback_) {
-    absl::StatusOr<std::unique_ptr<EntityPassTarget>> entity_pass_target =
-        CreateRenderTarget(renderer_,                  //
-                           color0.texture->GetSize(),  //
-                           /*clear_color=*/Color::BlackTransparent());
+    const bool retain =
+        GlassCache::kRetainBackground && glass.selected && !glass.reuse;
+    auto entity_pass_target =
+        CreateRenderTarget(renderer_, color0.texture->GetSize(),
+                           Color::BlackTransparent(), retain);
+    if (retain) {
+      if (entity_pass_target.ok()) {
+        glass.resolved =
+            (*entity_pass_target)->GetRenderTarget().GetRenderTargetTexture();
+      } else {
+        glass.selected = nullptr;
+        entity_pass_target = CreateRenderTarget(
+            renderer_, color0.texture->GetSize(), Color::BlackTransparent());
+      }
+    }
     if (!entity_pass_target.ok()) {
       return absl::ResourceExhaustedError(
           "Failed to allocate offscreen root render target for readback.");
@@ -1816,6 +1852,14 @@ absl::Status Canvas::SetupRenderPass() {
         LazyRenderingConfig(renderer_, std::move(entity_pass_target)));
   }
 
+  // Draw before any clips, even if dispatch later culls the backdrop.
+  if (glass.skip_pictures) {
+    if (!DrawResolvedBackdrop(renderer_, GetCurrentRenderPass(),
+                              glass.resolved)) {
+      // Replay every picture. The retained input is still valid for the blur.
+      glass.skip_pictures = false;
+    }
+  }
   end_cache.Release();
   return absl::OkStatus();
 }
@@ -1995,7 +2039,11 @@ void Canvas::SaveLayer(const Paint& paint,
       }
     }
 
-    if (!will_cache_backdrop_texture || !backdrop_data->texture_slot) {
+    auto& glass = renderer_.GetGlassCache();
+    if (glass.active && glass.reuse) {
+      --backdrop_count_;
+      input_texture = glass.resolved;
+    } else if (!will_cache_backdrop_texture || !backdrop_data->texture_slot) {
       backdrop_count_ -= backdrop_count;
 
       // The onscreen texture can be flipped to if:
@@ -2015,6 +2063,14 @@ void Canvas::SaveLayer(const Paint& paint,
         return SkipUntilMatchingRestore(total_content_depth);
       }
 
+      if (glass.active &&
+          (render_passes_.size() != 1u || input_texture != glass.resolved ||
+           input_texture == render_passes_.back()
+                                .GetEntityPassTarget()
+                                ->GetRenderTarget()
+                                .GetRenderTargetTexture())) {
+        glass.resolved.reset();
+      }
       if (will_cache_backdrop_texture) {
         backdrop_data->texture_slot = input_texture;
       }
@@ -2711,18 +2767,7 @@ std::shared_ptr<Texture> Canvas::FlipBackdrop(Point global_pass_position,
   // to blit the non-MSAA resolve texture of the previous pass to MSAA
   // textures (let alone a transient one).
   if (!contents_already_present) {
-    Rect size_rect = Rect::MakeSize(input_texture->GetSize());
-    auto msaa_backdrop_contents = TextureContents::MakeRect(size_rect);
-    msaa_backdrop_contents->SetStencilEnabled(false);
-    msaa_backdrop_contents->SetLabel("MSAA backdrop");
-    msaa_backdrop_contents->SetSourceRect(size_rect);
-    msaa_backdrop_contents->SetTexture(input_texture);
-
-    Entity msaa_backdrop_entity;
-    msaa_backdrop_entity.SetContents(std::move(msaa_backdrop_contents));
-    msaa_backdrop_entity.SetBlendMode(BlendMode::kSrc);
-    msaa_backdrop_entity.SetClipDepth(std::numeric_limits<uint32_t>::max());
-    if (!msaa_backdrop_entity.Render(renderer_, current_render_pass)) {
+    if (!DrawResolvedBackdrop(renderer_, current_render_pass, input_texture)) {
       VALIDATION_LOG << "Failed to render MSAA backdrop entity.";
       return nullptr;
     }

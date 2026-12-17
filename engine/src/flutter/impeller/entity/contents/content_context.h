@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "flutter/display_list/display_list.h"
 #include "flutter/display_list/image/dl_image.h"
 #include "flutter/fml/logging.h"
 #include "impeller/base/validation.h"
@@ -23,11 +24,71 @@
 #include "impeller/renderer/pipeline.h"
 #include "impeller/renderer/pipeline_descriptor.h"
 #include "impeller/renderer/render_target.h"
+#include "impeller/renderer/snapshot.h"
 #include "impeller/typographer/lazy_glyph_atlas.h"
 #include "impeller/typographer/typographer_context.h"
 #include "third_party/abseil-cpp/absl/status/statusor.h"
 
 namespace impeller {
+// Keep at most one blurred texture. Admit only after two equivalent frames
+// so continuous motion uses the normal frame pool.
+struct GlassCache {
+  // Retaining the entire resolve consumes several MiB per context.
+#if defined(SINK_IN_GLASS_RESOLVE) && SINK_IN_GLASS_RESOLVE
+  static constexpr bool kRetainBackground = true;
+#else
+  static constexpr bool kRetainBackground = false;
+#endif
+  sk_sp<flutter::DisplayList> previous;
+  Rect cull;
+  ISize size;
+  PixelFormat format = PixelFormat::kUnknown;
+  // Only this root operation may consume the match, even if a different
+  // backdrop survives culling. The current list owns the pointer.
+  const flutter::DlImageFilter* selected = nullptr;
+  std::shared_ptr<Texture> resolved;
+  bool reuse = false;
+  bool skip_pictures = false;
+  bool active = false;
+  std::optional<Snapshot> snapshot;
+  Matrix transform;
+  Matrix effect;
+  std::optional<Rect> hint;
+
+  void Begin(const sk_sp<flutter::DisplayList>& list,
+             const RenderTarget& target,
+             Rect rect,
+             bool eligible,
+             flutter::DisplayList::BackdropMatcher matches) {
+    const auto dimensions = target.GetRenderTargetSize();
+    if (!eligible ||
+        (kRetainBackground &&
+         (rect != Rect::MakeSize(dimensions) || list->has_rtree() ||
+          !list->root_has_backdrop_filter() ||
+          dimensions.width * dimensions.height > 3 * 1024 * 1024)) ||
+        list->bytes() > 1024 * 1024) {
+      *this = {};
+      return;
+    }
+    selected = nullptr;
+    const bool matched =
+        previous && cull == rect && size == target.GetRenderTargetSize() &&
+        format == target.GetRenderTargetPixelFormat() &&
+        list->MatchesBackdropInput(*previous, matches, selected);
+    if (!matched) {
+      selected = nullptr;
+      snapshot.reset();
+      resolved.reset();
+    }
+    reuse = matched && resolved && snapshot;
+    skip_pictures = reuse;
+    previous = list;
+    cull = rect;
+    size = target.GetRenderTargetSize();
+    format = target.GetRenderTargetPixelFormat();
+  }
+};
+
 /// Pipeline state configuration.
 ///
 /// Each unique combination of these options requires a different pipeline state
@@ -334,6 +395,7 @@ class ContentContext {
   // the display list renderer for immutable colored meshes.
   DlMeshCache& GetDlMeshCache() const;
 
+  GlassCache& GetGlassCache() const { return glass_cache_; }
   TextShadowCache& GetTextShadowCache() const { return *text_shadow_cache_; }
 
  protected:
@@ -387,6 +449,7 @@ class ContentContext {
 
   struct Pipelines;
   std::unique_ptr<Pipelines> pipelines_;
+  mutable GlassCache glass_cache_;
 
   /// Requests the default variant of every pipeline from the pipeline library
   /// of `context`.

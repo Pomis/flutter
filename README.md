@@ -34,6 +34,9 @@ The navigation bar occupies a small part of the screen. Its shader used to
 process a full-screen blurred backdrop. The [runtime effect filter](engine/src/flutter/impeller/entity/contents/filters/runtime_effect_filter_contents.cc)
 can now crop its input to the clip plus a sampling margin. The blur stays
 aligned to the original pixel grid as the clip moves.
+When the margin extends past a texture edge, the Gaussian filter trims
+whole texels from its padded output grid. This keeps the original edge
+sampling while reducing the area drawn in all three blur passes.
 
 This is a fork-specific opt-in. Set floats 2 and 3, immediately after the
 input size, to `-1e9` each. When the engine crops the input, it writes the
@@ -41,6 +44,44 @@ input origin into those slots. The shader must account for that offset and
 handle the unchanged sentinel on stock Flutter. Only use this for shaders
 whose sampling fits inside the 24-pixel margin.
 [Upstream discussion #194832](https://github.com/flutter/flutter/issues/194832)
+
+Shaders that can sample the scaled blur texture directly can also set
+floats 4 and 5 to `-2e9` each. For a compatible axis-aligned blur the
+engine skips the full-resolution copy, uses linear sampling and writes
+the physical pixels per texel to this pair. Convert local fragment
+coordinates to physical pixels by multiplying by the scale and adding
+the input origin. Use unit scale if the marker is unchanged. The original
+clipping opt-in alone keeps the full-resolution intermediate.
+
+### Reuse the blur while the foreground animates
+
+A single ungrouped backdrop with both markers can keep its cropped Gaussian
+texture across frames. The renderer compares drawing commands up to the
+backdrop, including nested pictures, transforms, clips and the blur settings.
+It fills a separate texture on the second matching frame and can reuse it
+from the third frame. The runtime shader and the foreground still draw with
+their current uniforms. The normal backdrop copy stays in place.
+
+Each rendering context holds at most one texture of up to 262,144 texels
+and the preceding display list if its recorded size fits within 1 MiB.
+The recorded size excludes external resources. Scrolling, changing the
+input, resizing the target or clearing the render target cache invalidates
+reuse. Images, runtime color sources and earlier save layers in the drawing
+prefix disable reuse.
+
+### Retain the resolved background behind glass
+
+Defining `SINK_IN_GLASS_RESOLVE=1` for the engine build enables a more
+memory-intensive variant. Apply the define to both the display list and
+Impeller targets. The default is off. On complete frames with a picture-only
+background the renderer can retain the resolved root color texture alongside
+the Gaussian result. A hit draws that texture before replaying root clips
+and the current foreground. This skips painting the background pictures
+and capturing a new backdrop. The full-screen textured draw remains.
+
+The extra texture is capped at 3,145,728 pixels, up to 12 MiB at four bytes
+per pixel. A change to the input drops the entry. Partial redraws, root
+spatial indexes and render paths that can overwrite the resolve are excluded.
 
 ### Keep frequently drawn meshes in GPU buffers
 

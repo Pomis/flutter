@@ -463,6 +463,104 @@ static bool CompareOps(const DisplayListStorage& storageA,
   return true;
 }
 
+// The input ends immediately before a single ungrouped backdrop. Only
+// compare commands whose pixels come entirely from the display list.
+// In particular an external image may change without a new drawing command.
+bool DisplayList::MatchesBackdropInput(const DisplayList& old,
+                                       BackdropMatcher matches,
+                                       const DlImageFilter*& selected,
+                                       unsigned depth) const {
+  if (depth > 12 || (depth && offsets_.size() != old.offsets_.size())) {
+    return false;
+  }
+  for (size_t i = 0; i < offsets_.size(); ++i) {
+    if (i >= old.offsets_.size()) {
+      return false;
+    }
+    auto a = reinterpret_cast<const DLOp*>(storage_.base() + offsets_[i]);
+    auto b =
+        reinterpret_cast<const DLOp*>(old.storage_.base() + old.offsets_[i]);
+    if (a->type != b->type) {
+      return false;
+    }
+#if defined(SINK_IN_GLASS_RESOLVE) && SINK_IN_GLASS_RESOLVE
+    // The root replays transforms, saves and clips on a hit. Only picture
+    // draws are replaced by the retained background.
+    if (!depth && GetOpCategory(a->type) == DisplayListOpCategory::kRendering) {
+      return false;
+    }
+#endif
+    using Op = DisplayListOpType;
+    switch (a->type) {
+      case Op::kSaveLayerBackdrop: {
+        if (depth) {
+          return false;
+        }
+        const auto* x = static_cast<const SaveLayerBackdropOp*>(a);
+        const auto* y = static_cast<const SaveLayerBackdropOp*>(b);
+        selected = x->backdrop.get();
+        return !x->backdrop_id_ && !y->backdrop_id_ && x->rect == y->rect &&
+               x->options == y->options &&
+               matches(x->backdrop.get(), y->backdrop.get());
+      }
+      case Op::kDrawDisplayList: {
+        const auto* x = static_cast<const DrawDisplayListOp*>(a);
+        const auto* y = static_cast<const DrawDisplayListOp*>(b);
+        if (x->opacity != y->opacity ||
+            !x->display_list->MatchesBackdropInput(*y->display_list, matches,
+                                                   selected, depth + 1)) {
+          return false;
+        }
+        continue;
+      }
+      case Op::kSave:
+        // A save's restore index and depth include foreground draws.
+        continue;
+      case Op::kSaveLayer:
+      case Op::kSetSharedImageFilter:
+      case Op::kSetImageColorSource:
+      case Op::kSetRuntimeEffectColorSource:
+      case Op::kDrawImage:
+      case Op::kDrawImageWithAttr:
+      case Op::kDrawImageRect:
+      case Op::kDrawImageNine:
+      case Op::kDrawImageNineWithAttr:
+      case Op::kDrawAtlas:
+      case Op::kDrawAtlasCulled:
+        return false;
+      default:
+        break;
+    }
+    DisplayListCompare result;
+    switch (a->type) {
+#define MATCH_OP(name)                                \
+  case Op::k##name:                                   \
+    result = static_cast<const name##Op*>(a)->equals( \
+        static_cast<const name##Op*>(b));             \
+    break;
+      FOR_EACH_DISPLAY_LIST_OP(MATCH_OP)
+#undef MATCH_OP
+      default:
+        return false;
+    }
+    if (result == DisplayListCompare::kNotEqual) {
+      return false;
+    }
+    if (result == DisplayListCompare::kUseBulkCompare) {
+      const auto bytes =
+          (i + 1 < offsets_.size() ? offsets_[i + 1] : storage_.size()) -
+          offsets_[i];
+      const auto other = (i + 1 < old.offsets_.size() ? old.offsets_[i + 1]
+                                                      : old.storage_.size()) -
+                         old.offsets_[i];
+      if (bytes != other || memcmp(a, b, bytes) != 0) {
+        return false;
+      }
+    }
+  }
+  return depth != 0;
+}
+
 bool DisplayList::Equals(const DisplayList* other) const {
   if (this == other) {
     return true;
