@@ -51,6 +51,8 @@ class PipelineLibraryVK final
  private:
   friend ContextVK;
 
+  void PostPipelineCacheSave();
+
   std::weak_ptr<DeviceHolderVK> device_holder_;
   std::shared_ptr<PipelineCacheVK> pso_cache_;
   std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner_;
@@ -60,9 +62,8 @@ class PipelineLibraryVK final
   std::atomic_size_t frames_acquired_ = 0u;
   PipelineKey pipeline_key_ IPLR_GUARDED_BY(pipelines_mutex_) = 1;
   bool is_valid_ = false;
-  /// Whether a pipeline has been created since the last persist was posted.
-  /// Set on the thread that creates the pipeline, and cleared when a persist
-  /// is posted.
+  /// Set by pipeline creation and cleared by periodic or teardown saves.
+  /// An early snapshot leaves this set for the next regular save.
   std::atomic_bool cache_dirty_ = false;
   std::shared_ptr<PipelineCompileQueueVulkan> compile_queue_;
 

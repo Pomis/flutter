@@ -26,6 +26,9 @@ class PipelineCacheVK {
 
   bool IsValid() const;
 
+  // True only when this cache started empty on a device with early saves.
+  bool NeedsInitialSave() const { return needs_initial_save_; }
+
   vk::UniquePipeline CreatePipeline(const vk::GraphicsPipelineCreateInfo& info);
 
   vk::UniquePipeline CreatePipeline(const vk::ComputePipelineCreateInfo& info);
@@ -47,6 +50,7 @@ class PipelineCacheVK {
   const fml::UniqueFD cache_directory_;
   vk::UniquePipelineCache cache_;
   bool is_valid_ = false;
+  bool needs_initial_save_ = false;
   Mutex persist_mutex_;
 
   PipelineCacheVK(const PipelineCacheVK&) = delete;

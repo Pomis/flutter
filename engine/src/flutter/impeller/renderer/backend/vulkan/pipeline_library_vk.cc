@@ -287,16 +287,23 @@ void PipelineLibraryVK::RemovePipelinesWithEntryPoint(
 }
 
 void PipelineLibraryVK::DidAcquireSurfaceFrame() {
-  if (++frames_acquired_ == 50u) {
+  const auto frame = ++frames_acquired_;
+  // A short session may end before frame 50. Take one early snapshot
+  // without consuming the dirty bit used by periodic and teardown saves.
+  if (frame == 2u && pso_cache_->NeedsInitialSave() && cache_dirty_) {
+    PostPipelineCacheSave();
+  } else if (frame % 50u == 0u) {
     PersistPipelineCacheToDisk();
-    frames_acquired_ = 0;
   }
 }
 
 void PipelineLibraryVK::PersistPipelineCacheToDisk() {
-  if (!cache_dirty_.exchange(false)) {
-    return;
+  if (cache_dirty_.exchange(false)) {
+    PostPipelineCacheSave();
   }
+}
+
+void PipelineLibraryVK::PostPipelineCacheSave() {
   worker_task_runner_->PostTask(
       [weak_cache = decltype(pso_cache_)::weak_type(pso_cache_)]() {
         auto cache = weak_cache.lock();

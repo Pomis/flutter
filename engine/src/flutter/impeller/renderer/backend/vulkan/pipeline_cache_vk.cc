@@ -8,10 +8,17 @@
 
 #include <sstream>
 
+#include "flutter/fml/build_config.h"
 #include "flutter/fml/mapping.h"
 #include "impeller/base/allocation_size.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/pipeline_cache_data_vk.h"
+
+#ifdef FML_OS_ANDROID
+#include <sys/system_properties.h>
+
+#include <string_view>
+#endif
 
 namespace impeller {
 
@@ -60,6 +67,18 @@ PipelineCacheVK::PipelineCacheVK(std::shared_ptr<const Capabilities> caps,
   }
 
   is_valid_ = !!cache_;
+#ifdef FML_OS_ANDROID
+  // Restrict the extra disk write to the measured Redmi 15C configuration.
+  // The driver rejection path above also resets initialDataSize to zero.
+  if (is_valid_ && cache_info.initialDataSize == 0u &&
+      cache_directory_.is_valid() &&
+      std::string_view(vk_caps.GetPhysicalDeviceProperties().deviceName.data()) ==
+          "Mali-G52 MC2") {
+    char model[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.product.model", model);
+    needs_initial_save_ = std::string_view(model) == "25078RA3EE";
+  }
+#endif  // FML_OS_ANDROID
 }
 
 PipelineCacheVK::~PipelineCacheVK() {
