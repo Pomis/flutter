@@ -1523,6 +1523,7 @@ void ContentContext::ClearCachedTextures() const {
 }
 
 void ContentContext::ClearRenderTargetCache() const {
+  dl_mesh_cache_.reset();
   if (render_target_cache_) {
     render_target_cache_->Clear();
   }

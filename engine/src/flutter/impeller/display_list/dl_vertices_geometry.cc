@@ -4,7 +4,9 @@
 
 #include "impeller/display_list/dl_vertices_geometry.h"
 
+#include <array>
 #include "display_list/dl_vertices.h"
+#include "impeller/core/device_buffer.h"
 #include "impeller/core/formats.h"
 #include "impeller/display_list/skia_conversions.h"
 #include "impeller/entity/contents/pipelines.h"
@@ -55,12 +57,90 @@ static std::vector<uint16_t> fromFanIndices(size_t vertex_count,
 
 }  // namespace
 
+// A draw owns its BufferViews independently of the cache, including after
+// eviction. Keep only a weak reference to the source so a recycled pointer
+// cannot hit a stale mesh. A short history filters out one-shot vertices.
+class DlMeshCache {
+ public:
+  struct Entry {
+    std::weak_ptr<const flutter::DlVertices> source;
+    Matrix uv;
+    VertexBuffer buffers;
+    size_t bytes = 0;
+    uint64_t last_use = 0;
+  };
+
+  static constexpr size_t kBudget = 8 * 1024 * 1024;
+
+  template <typename Build>
+  VertexBuffer FindOrBuild(
+      const std::shared_ptr<const flutter::DlVertices>& source,
+      const Matrix& uv,
+      size_t bytes,
+      Build build) {
+    Entry* oldest = &entries_[0];
+    for (auto& entry : entries_) {
+      if (entry.bytes && entry.source.expired()) {
+        Remove(entry);
+      }
+      if (entry.bytes && entry.source.lock() == source && entry.uv == uv) {
+        entry.last_use = ++clock_;
+        return entry.buffers;
+      }
+      if (entry.last_use < oldest->last_use) {
+        oldest = &entry;
+      }
+    }
+
+    auto& seen = history_[(reinterpret_cast<uintptr_t>(source.get()) >> 5) %
+                          history_.size()];
+    if (seen.lock() != source) {
+      seen = source;
+      return {};
+    }
+    Remove(*oldest);
+    while (used_ + bytes > kBudget) {
+      Entry* victim = nullptr;
+      for (auto& entry : entries_) {
+        if (entry.bytes && (!victim || entry.last_use < victim->last_use)) {
+          victim = &entry;
+        }
+      }
+      Remove(*victim);
+    }
+    auto buffers = build();
+    if (buffers) {
+      *oldest = {source, uv, buffers, bytes, ++clock_};
+      used_ += bytes;
+    }
+    return buffers;
+  }
+
+ private:
+  void Remove(Entry& entry) {
+    used_ -= entry.bytes;
+    entry = {};
+  }
+  std::array<Entry, 32> entries_;
+  std::array<std::weak_ptr<const flutter::DlVertices>, 127> history_;
+  size_t used_ = 0;
+  uint64_t clock_ = 0;
+};
+
+DlMeshCache& ContentContext::GetDlMeshCache() const {
+  if (!dl_mesh_cache_) {
+    dl_mesh_cache_ = std::make_shared<DlMeshCache>();
+  }
+  return *dl_mesh_cache_;
+}
+
 /////// Vertices Geometry ///////
 
 DlVerticesGeometry::DlVerticesGeometry(
     const std::shared_ptr<const flutter::DlVertices>& vertices,
-    const ContentContext& renderer)
-    : vertices_(vertices) {
+    const ContentContext& renderer,
+    bool retain_colors)
+    : vertices_(vertices), retain_colors_(retain_colors) {
   performed_normalization_ = MaybePerformIndexNormalization(renderer);
   bounds_ = vertices_->GetBounds();
 }
@@ -161,34 +241,69 @@ GeometryResult DlVerticesGeometry::GetPositionUVColorBuffer(
   const Point* coordinates = has_texture_coordinates
                                  ? vertices_->texture_coordinate_data()
                                  : vertices_->vertex_data();
-  BufferView vertex_buffer = renderer.GetTransientsDataBuffer().Emplace(
-      vertex_count * sizeof(VS::PerVertexData), alignof(VS::PerVertexData),
-      [&](uint8_t* data) {
-        VS::PerVertexData* vtx_contents =
-            reinterpret_cast<VS::PerVertexData*>(data);
-        const Point* vertex_points = vertices_->vertex_data();
-        for (auto i = 0; i < vertex_count; i++) {
-          Point texture_coord = coordinates[i];
-          Point uv = uv_transform * texture_coord;
-          Color color = has_colors
-                            ? skia_conversions::ToColor(vertices_->colors()[i])
-                                  .Premultiply()
-                            : Color::BlackTransparent();
-          VS::PerVertexData vertex_data = {.vertices = vertex_points[i],
-                                           .texture_coords = uv,
-                                           .color = color};
-          vtx_contents[i] = vertex_data;
-        }
-      });
-
-  BufferView index_buffer = {};
-  auto index_count =
+  const size_t vertex_bytes = vertex_count * sizeof(VS::PerVertexData);
+  auto pack = [&](uint8_t* data) {
+    VS::PerVertexData* vtx_contents =
+        reinterpret_cast<VS::PerVertexData*>(data);
+    const Point* vertex_points = vertices_->vertex_data();
+    for (auto i = 0; i < vertex_count; i++) {
+      Point texture_coord = coordinates[i];
+      Point uv = uv_transform * texture_coord;
+      Color color =
+          has_colors
+              ? skia_conversions::ToColor(vertices_->colors()[i]).Premultiply()
+              : Color::BlackTransparent();
+      VS::PerVertexData vertex_data = {
+          .vertices = vertex_points[i], .texture_coords = uv, .color = color};
+      vtx_contents[i] = vertex_data;
+    }
+  };
+  const size_t index_count =
       performed_normalization_ ? indices_.size() : vertices_->index_count();
   const uint16_t* indices_data =
       performed_normalization_ ? indices_.data() : vertices_->indices();
+  const size_t index_bytes = index_count * sizeof(uint16_t);
+  const size_t bytes = vertex_bytes + index_bytes;
+  if (retain_colors_ && has_colors && !has_texture_coordinates &&
+      vertices_->mode() == flutter::DlVertexMode::kTriangles &&
+      vertex_count >= 128 && bytes <= DlMeshCache::kBudget) {
+    auto buffers = renderer.GetDlMeshCache().FindOrBuild(
+        vertices_, uv_transform, bytes, [&]() -> VertexBuffer {
+          auto allocator = renderer.GetContext()->GetResourceAllocator();
+          auto vertex = allocator->CreateBuffer(
+              {.storage_mode = StorageMode::kHostVisible,
+               .size = vertex_bytes});
+          if (!vertex || !vertex->OnGetContents()) {
+            return {};
+          }
+          pack(vertex->OnGetContents());
+          vertex->Flush();
+          BufferView index;
+          if (index_count) {
+            auto buffer = allocator->CreateBufferWithCopy(
+                reinterpret_cast<const uint8_t*>(indices_data), index_bytes);
+            if (!buffer) {
+              return {};
+            }
+            index = DeviceBuffer::AsBufferView(std::move(buffer));
+          }
+          return {DeviceBuffer::AsBufferView(std::move(vertex)), index,
+                  index_count ? index_count : static_cast<size_t>(vertex_count),
+                  index_count ? IndexType::k16bit : IndexType::kNone};
+        });
+    if (buffers) {
+      return {.type = GetPrimitiveType(),
+              .vertex_buffer = std::move(buffers),
+              .transform = entity.GetShaderTransform(pass)};
+    }
+  }
+
+  BufferView vertex_buffer = renderer.GetTransientsDataBuffer().Emplace(
+      vertex_bytes, alignof(VS::PerVertexData), pack);
+  BufferView index_buffer = {};
   if (index_count) {
     index_buffer = renderer.GetTransientsIndexesBuffer().Emplace(
-        indices_data, index_count * sizeof(uint16_t), alignof(uint16_t));
+        indices_data, index_bytes, alignof(uint16_t));
   }
 
   return GeometryResult{

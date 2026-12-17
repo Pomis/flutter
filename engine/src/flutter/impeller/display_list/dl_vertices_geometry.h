@@ -15,7 +15,8 @@ namespace impeller {
 class DlVerticesGeometry final : public VerticesGeometry {
  public:
   DlVerticesGeometry(const std::shared_ptr<const flutter::DlVertices>& vertices,
-                     const ContentContext& renderer);
+                     const ContentContext& renderer,
+                     bool retain_colors = false);
 
   ~DlVerticesGeometry() = default;
 
@@ -56,6 +57,7 @@ class DlVerticesGeometry final : public VerticesGeometry {
   std::vector<uint16_t> indices_;
   bool performed_normalization_ = false;
   Rect bounds_;
+  const bool retain_colors_;
 };
 
 }  // namespace impeller

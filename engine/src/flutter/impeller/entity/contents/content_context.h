@@ -119,6 +119,7 @@ enum ConicalKind {
 
 class Tessellator;
 class RenderTargetCache;
+class DlMeshCache;
 
 class ContentContext {
  public:
@@ -328,6 +329,10 @@ class ContentContext {
   /// @brief Resets the transients buffers held onto by the content context.
   void ResetTransientsBuffers();
 
+  // Raster thread only, like the transient buffers. Lazily allocated by
+  // the display list renderer for immutable colored meshes.
+  DlMeshCache& GetDlMeshCache() const;
+
   TextShadowCache& GetTextShadowCache() const { return *text_shadow_cache_; }
 
  protected:
@@ -398,6 +403,7 @@ class ContentContext {
   std::shared_ptr<Texture> empty_texture_;
   std::unique_ptr<TextShadowCache> text_shadow_cache_;
 
+  mutable std::shared_ptr<DlMeshCache> dl_mesh_cache_;
   bool is_texture_caching_enabled_ = false;
   mutable std::unordered_map<const flutter::DlImage*, std::shared_ptr<Texture>>
       texture_cache_;

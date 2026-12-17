@@ -961,8 +961,9 @@ void CanvasDlDispatcher::drawVertices(
   AUTO_DEPTH_WATCHER(1u);
 
   GetCanvas().DrawVertices(
-      std::make_shared<DlVerticesGeometry>(vertices, renderer_), dl_mode,
-      paint_);
+      std::make_shared<DlVerticesGeometry>(
+          vertices, renderer_, dl_mode == flutter::DlBlendMode::kDst),
+      dl_mode, paint_);
 }
 
 void CanvasDlDispatcher::SetBackdropData(
