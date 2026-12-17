@@ -15,6 +15,51 @@
 namespace impeller {
 namespace testing {
 
+TEST(TaperedStrokesTest, ShadedHatchCarriesInkAndKeepsEndpoints) {
+  // Three equal middle samples. Unlit margins borrow their nearest ink
+  // but must keep zero width, even if a previous line left values there.
+  const double input[] = {
+      2,   0, 0, 0,   1,   0,   0,    1,    1,   1, 0, 3,   0,   0,   1,
+      1,   0, 1, 3,   0.4, 0.5, 0.5,  0.25, 128, 2, 3, 0.4, 0.5, 0.5, 0.25,
+      128, 3, 3, 0.4, 0.5, 0.5, 0.25, 128,  4,   3, 0, 0,   1,   1,   0,
+  };
+  double out[21];
+  ASSERT_EQ(InternalFlutter_ShadedHatchV1(input, 45, 1, 3, true, out, 21), 4);
+  EXPECT_EQ(out[0], 4);
+  EXPECT_EQ(out[1], 0);
+  EXPECT_EQ(out[3], 0);
+  EXPECT_EQ(out[4], 0x80bf8080);
+  EXPECT_DOUBLE_EQ(out[7], 0.4625);
+  EXPECT_EQ(out[9], 3);
+  EXPECT_EQ(out[13], 4);
+  EXPECT_EQ(out[15], 0);
+  EXPECT_EQ(out[16], out[4]);
+  ASSERT_EQ(InternalFlutter_ShadedHatchV1(input, 45, 1, 3, false, out, 21), 5);
+  EXPECT_EQ(out[9], 2);
+}
+
+TEST(TaperedStrokesTest, ShadedHatchValidatesBuffersAndLighting) {
+  double input[24] = {};
+  double out[9];
+  auto run = [&](uint32_t length, uint32_t first, uint32_t last, uint32_t cap) {
+    return InternalFlutter_ShadedHatchV1(input, length, first, last, true, out,
+                                         cap);
+  };
+  EXPECT_EQ(run(24, 0, 1, 9), 0);
+  EXPECT_EQ(run(23, 0, 1, 9), -1);
+  EXPECT_EQ(run(24, 1, 0, 9), -1);
+  EXPECT_EQ(run(24, 0, 2, 9), -1);
+  EXPECT_EQ(run(24, 0, 1, 8), -1);
+  EXPECT_EQ(run(10 + 7 * 242, 0, 1, UINT32_MAX), -1);
+  for (auto& value : input) {
+    value = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(run(24, 0, 1, 9), -1);
+    value = 0;
+  }
+  input[16] = 256;
+  EXPECT_EQ(run(24, 0, 1, 9), -1);
+}
+
 TEST(TaperedStrokesTest, ShadedCapsCoverageAndSeparateStrokes) {
   const double input[] = {2,    1,          2, -1, 0xff112233, 3, 2,
                           0.25, 0x80445566, 1, 7,  8,          1, 0xaa000000};

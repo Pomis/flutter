@@ -31,6 +31,25 @@ extern "C"
                                           uint16_t* indices,
                                           uint32_t index_count);
 
+// Build one shaded material cut in the ordinary tapered-stroke format.
+// Input: weight, dim/bright/highlight RGB triples, then one tuple per point
+// (x, y, light, sheen, thinning, floor, alpha). Only [first,last] has
+// lighting. Return the kept point count, 0 for invisible, -1 for invalid.
+// Lengths are in doubles. The two buffers must be distinct.
+extern "C"
+#if defined(_WIN32)
+    __declspec(dllexport)
+#else
+    __attribute__((visibility("default")))
+#endif
+    int32_t InternalFlutter_ShadedHatchV1(const double* input,
+                                          uint32_t length,
+                                          uint32_t first,
+                                          uint32_t last,
+                                          bool straight,
+                                          double* output,
+                                          uint32_t capacity);
+
 // Shared by the CPU reference and Impeller's mapped buffer writer.
 // Each callback consumes four float positions and the two ARGB colors.
 template <class Emit>
