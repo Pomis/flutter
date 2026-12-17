@@ -9,7 +9,8 @@ them after a short session on the Redmi 15C.
 Line batching and mesh reuse work with existing Flutter drawing APIs.
 The backdrop optimization requires a compatible shader. The native stroke
 renderer is experimental and requires an explicit Android integration.
-The startup change applies to one Redmi 15C configuration.
+The early pipeline cache save targets one Redmi 15C configuration.
+Android apps can opt into three additional startup changes.
 
 [Compare this fork with upstream master](https://github.com/flutter/flutter/compare/master...Pomis:master)
 
@@ -86,6 +87,24 @@ pipeline has been created. The next launch can reuse the saved pipelines.
 The [save schedule](engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_library_vk.cc)
 preserves periodic and swapchain teardown saves. A restored nonempty cache
 skips the extra write. Other devices keep their existing behavior.
+
+## Android startup options
+
+These three options are off by default. The Android embedding passes the
+first as an engine flag and the other two as Dart entrypoint arguments.
+
+- `--prewarm-vulkan-device` starts [Impeller backend selection](engine/src/flutter/shell/platform/android/android_context_dynamic_impeller.cc)
+  on a worker. The first dynamic context with matching settings can reuse
+  the result. The worker needs neither a window nor a surface.
+- `--merge-after-render` keeps Dart on its dedicated UI thread until the
+  first render submission. In Android release builds using `mergeAfterLaunch`,
+  the [engine](engine/src/flutter/shell/common/engine.cc) then schedules the
+  handoff to the platform thread. A two-second fallback handles launches
+  that never submit a frame.
+- `--boost-startup-ui` works only with the deferred handoff. The engine
+  requests a nice value of `-8` if that would raise the UI thread's priority.
+  It attempts to restore the previous value at handoff or engine teardown.
+  Android can deny the request.
 
 ## Build the fork
 
