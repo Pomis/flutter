@@ -21,6 +21,9 @@ namespace flutter {
 /// [AndroidContextGLImpeller] or an [AndroidContextVKImpeller].
 class AndroidContextDynamicImpeller : public AndroidContext {
  public:
+  // Prepare one Vulkan backend before Android creates its first window.
+  static void Prewarm(const ContextSettings& settings);
+
   explicit AndroidContextDynamicImpeller(
       const AndroidContext::ContextSettings& settings,
       std::shared_ptr<fml::BasicTaskRunner> io_task_runner);

@@ -21,6 +21,7 @@
 #include "flutter/lib/ui/plugins/callback_cache.h"
 #include "flutter/runtime/dart_vm.h"
 #include "flutter/shell/common/switches.h"
+#include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
 #include "flutter/shell/platform/android/android_rendering_selector.h"
 #include "flutter/shell/platform/android/context/android_context.h"
@@ -203,6 +204,18 @@ void FlutterMain::Init(JNIEnv* env,
   // Not thread safe. Will be removed when FlutterMain is refactored to no
   // longer be a singleton.
   g_flutter_main.reset(new FlutterMain(settings, android_rendering_api));
+#if FLUTTER_RELEASE
+  if (api_level >= 34 &&
+      android_rendering_api == AndroidRenderingAPI::kImpellerAutoselect &&
+      command_line.HasOption("prewarm-vulkan-device")) {
+    AndroidContext::ContextSettings context;
+    context.enable_validation = settings.enable_vulkan_validation;
+    context.enable_gpu_tracing = settings.enable_vulkan_gpu_tracing;
+    context.enable_surface_control = settings.enable_surface_control;
+    context.impeller_flags.use_sdfs = settings.impeller_use_sdfs;
+    AndroidContextDynamicImpeller::Prewarm(context);
+  }
+#endif
   g_flutter_main->SetupDartVMServiceUriCallback(env);
 }
 

@@ -4,6 +4,9 @@
 
 #include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 
+#include <future>
+#include <mutex>
+
 #include <android/api-level.h>
 #include <sys/system_properties.h>
 #include <cstdlib>
@@ -155,7 +158,51 @@ GetActualRenderingAPIForImpeller(
   }
   return vulkan_backend;
 }
+
+// Only the first matching context may consume the speculative backend.
+// No surface or JNI object is passed to the worker.
+struct PendingBackend {
+  std::mutex mutex;
+  AndroidContext::ContextSettings settings;
+  std::future<std::shared_ptr<AndroidContextVKImpeller>> result;
+};
+PendingBackend& Pending() {
+  static PendingBackend pending;
+  return pending;
+}
+std::shared_ptr<AndroidContextVKImpeller> SelectBackend(
+    const AndroidContext::ContextSettings& requested) {
+  auto& pending = Pending();
+  decltype(pending.result) result;
+  {
+    std::lock_guard<std::mutex> guard(pending.mutex);
+    const auto& saved = pending.settings;
+    if (pending.result.valid() &&
+        saved.enable_validation == requested.enable_validation &&
+        saved.enable_gpu_tracing == requested.enable_gpu_tracing &&
+        saved.enable_surface_control == requested.enable_surface_control &&
+        saved.impeller_flags == requested.impeller_flags) {
+      result = std::move(pending.result);
+    }
+  }
+  return result.valid() ? result.get()
+                        : GetActualRenderingAPIForImpeller(
+                              android_get_device_api_level(), requested);
+}
 }  // namespace
+
+void AndroidContextDynamicImpeller::Prewarm(const ContextSettings& settings) {
+  auto& pending = Pending();
+  std::lock_guard<std::mutex> guard(pending.mutex);
+  if (pending.result.valid()) {
+    return;
+  }
+  pending.settings = settings;
+  pending.result = std::async(std::launch::async, [settings] {
+    return GetActualRenderingAPIForImpeller(android_get_device_api_level(),
+                                            settings);
+  });
+}
 
 AndroidContextDynamicImpeller::AndroidContextDynamicImpeller(
     const AndroidContext::ContextSettings& settings,
@@ -211,8 +258,7 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
 #ifdef FML_DCHECK_IS_ON
   setup_thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
 #endif
-  vk_context_ = GetActualRenderingAPIForImpeller(android_get_device_api_level(),
-                                                 settings_);
+  vk_context_ = SelectBackend(settings_);
   if (!vk_context_) {
     gl_context_ = std::make_shared<AndroidContextGLImpeller>(
         std::make_unique<impeller::egl::Display>(),
