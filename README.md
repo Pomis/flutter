@@ -1,12 +1,15 @@
 # Flutter for Sink In
 
-This is [Pomis’s fork of Flutter](https://github.com/Pomis/flutter). I use it to
-work on Impeller performance for [Sink In](https://sink-in.app), an English
-learning app with animated, engraved illustrations.
+I maintain this [Flutter fork](https://github.com/Pomis/flutter) for
+[Sink In](https://sink-in.app), an English learning app with animated,
+engraved illustrations. The engine draws thousands of short strokes per frame.
+It also saves Vulkan pipelines early enough for the next launch to reuse
+them after a short session on the Redmi 15C.
 
-A single illustration can contain thousands of short strokes. Many stay still
-while a few objects move. A glass navigation bar also samples a narrow strip
-of the scene behind it. These workloads led to three changes in the engine.
+Line batching and mesh reuse work with existing Flutter drawing APIs.
+The backdrop optimization requires a compatible shader. The native stroke
+renderer is experimental and requires an explicit Android integration.
+The startup change applies to one Redmi 15C configuration.
 
 [Compare this fork with upstream master](https://github.com/flutter/flutter/compare/master...Pomis:master)
 
@@ -50,6 +53,40 @@ no texture coordinates and `BlendMode.dst`. It keeps up to 32 entries and
 8 MiB of buffer data per rendering context. Recreating an identical
 `ui.Vertices` object every frame misses the cache.
 
+### Draw tapered strokes and hatching on Android
+
+The experimental stroke renderer lets the app send centerline samples,
+widths and colors instead of building a triangle mesh in Dart. Impeller
+[generates the grid](engine/src/flutter/impeller/tessellator/tapered_strokes.h)
+directly in mapped buffers. For color-only strokes with `BlendMode.dst`,
+each vertex uses 24 bytes for position and premultiplied color. Textured
+strokes keep their texture coordinates. Ordinary Flutter meshes keep
+their existing layout.
+
+The [Android exports](engine/src/flutter/shell/platform/android/android_exports.lst)
+are private to this fork. V1 writes the reference grid into caller-provided
+arrays. V2 stores a packed batch in a fresh, one-point `ui.Vertices` wrapper
+before its first draw. V3 also accepts a straight hatch command with a
+radial weight profile. The [display list](engine/src/flutter/display_list/dl_vertices.cc)
+owns the samples until the last draw releases them.
+
+Apps using the [native entry points](engine/src/flutter/lib/ui/painting/vertices.cc)
+should check symbol availability and Impeller support, and keep a Dart
+fallback for stock engines and unsupported batches. No existing
+`Canvas.drawVertices` call opts into this path automatically.
+
+### Save Vulkan pipelines during short sessions
+
+On the Redmi 15C (model `25078RA3EE` with `Mali-G52 MC2`), a short session
+can end before the regular save at frame 50. If the [pipeline cache](engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_cache_vk.cc)
+starts empty or the driver rejects its contents, Impeller posts one extra
+save to a worker when it acquires the second surface frame, provided a
+pipeline has been created. The next launch can reuse the saved pipelines.
+
+The [save schedule](engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_library_vk.cc)
+preserves periodic and swapchain teardown saves. A restored nonempty cache
+skips the extra write. Other devices keep their existing behavior.
+
 ## Build the fork
 
 The commits on `master` sit on top of [flutter/flutter](https://github.com/flutter/flutter).
@@ -57,5 +94,17 @@ To try them, follow the [engine setup guide](docs/engine/contributing/Setting-up
 and [build a local engine](docs/engine/contributing/Compiling-the-engine.md)
 from this checkout. Running the Flutter tool with its default downloaded
 engine will skip the local C++ changes.
+
+## Verification
+
+The [stroke tests](engine/src/flutter/impeller/tessellator/tapered_strokes_unittests.cc)
+cover grid generation, rounded bounds and batch limits. The [display-list tests](engine/src/flutter/display_list/dl_tapered_strokes_unittests.cc)
+check input ownership, validation and hatch expansion. The [canvas test](engine/src/flutter/impeller/display_list/canvas_unittests.cc)
+checks that the compact layout stays separate from textured vertices.
+
+Device experiments used Android arm64 builds based on Flutter 3.50.0.
+The fork follows upstream `master`, so those builds and this branch can
+differ. Building the fork does not change the engine bundled with an
+existing app release.
 
 [Flutter documentation](https://docs.flutter.dev/) · [License](LICENSE)
