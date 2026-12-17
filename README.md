@@ -1,128 +1,79 @@
-<a href="https://flutter.dev/">
-  <h1 align="center">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://docs.flutter.dev/logo_dark.png">
-      <img alt="Flutter" src="https://docs.flutter.dev/logo.png">
-    </picture>
-  </h1>
-</a>
+# Flutter for Sink In
 
-[![Flutter CI Status](https://flutter-dashboard.appspot.com/api/public/build-status-badge?repo=flutter)](https://flutter-dashboard.appspot.com/#/build?repo=flutter)
-[![Discord badge][]][Discord instructions]
-[![Twitter handle][]][Twitter badge]
-[![BlueSky badge][]][BlueSky handle]
-[![LFX Health Score](https://insights.linuxfoundation.org/api/badge/health-score?project=flutter)](https://insights.linuxfoundation.org/project/flutter)
-[![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/5631/badge)](https://bestpractices.coreinfrastructure.org/projects/5631)
-[![SLSA 1](https://slsa.dev/images/gh-badge-level1.svg)](https://slsa.dev)
+This is [Pomis’s fork of Flutter](https://github.com/Pomis/flutter). I use it to
+work on Impeller performance for [Sink In](https://sink-in.app), an English
+learning app with animated, engraved illustrations.
 
-Flutter is Google's SDK for crafting beautiful, fast user experiences for
-mobile, web, and desktop from a single codebase. Flutter works with existing
-code, is used by developers and organizations around the world, and is free and
-open source.
+A single illustration can contain thousands of short strokes. Many stay still
+while a few objects move. A glass navigation bar also samples a narrow strip
+of the scene behind it. These workloads led to three changes in the engine.
 
-## Documentation
+[Compare this fork with upstream master](https://github.com/flutter/flutter/compare/master...Pomis:master)
 
-* [Install Flutter](https://docs.flutter.dev/get-started)
-* [Flutter documentation](https://docs.flutter.dev)
-* [Development wiki](./docs/README.md)
-* [Contributing to Flutter](https://github.com/flutter/flutter/blob/main/CONTRIBUTING.md)
+## What changes in Impeller
 
-For release and other announcements, join the
-[flutter-announce](https://groups.google.com/g/flutter-announce)
-mailing list. Our documentation also tracks [breaking
-changes](https://docs.flutter.dev/release/breaking-changes) across releases.
+### Batch lines and polygons
 
-## Terms of service
+A single call to `Canvas.drawRawPoints` could produce a separate draw for
+every line segment. [LineFieldGeometry](engine/src/flutter/impeller/entity/geometry/line_field_geometry.cc)
+combines compatible segments into one triangle strip. This works for
+`drawPoints` and `drawRawPoints` in both line and polygon modes. Hairlines,
+filters and other cases that require individual draws keep the original path.
 
-The Flutter tool may occasionally download resources from Google servers. By
-downloading or using the Flutter SDK, you agree to the Google Terms of Service:
-https://policies.google.com/terms
+In a profile build on a OnePlus 6, drawing 800 lines took **1.71 million
+raster-thread instructions per frame**, down from 14.89 million.
+[Upstream discussion #196981](https://github.com/flutter/flutter/issues/196981)
 
-For example, when installed from GitHub (as opposed to from a prepackaged
-archive), the Flutter tool will download the Dart SDK from Google servers
-immediately when first run, as it is used to execute the `flutter` tool itself.
-This will also occur when Flutter is upgraded (e.g. by running the `flutter
-upgrade` command).
+### Limit the backdrop a shader processes
 
-## About Flutter
+The navigation bar occupies a small part of the screen. Its shader used to
+process a full-screen blurred backdrop. The [runtime effect filter](engine/src/flutter/impeller/entity/contents/filters/runtime_effect_filter_contents.cc)
+can now crop its input to the clip plus a sampling margin. The blur stays
+aligned to the original pixel grid as the clip moves.
 
-We think Flutter will help you create beautiful, fast apps, with a productive,
-extensible and open development model, whether you're targeting iOS or Android,
-web, Windows, macOS, Linux or embedding it as the UI toolkit for a platform of
-your choice.
+This is a fork-specific opt-in. Set floats 2 and 3, immediately after the
+input size, to `-1e9` each. When the engine crops the input, it writes the
+input origin into those slots. The shader must account for that offset and
+handle the unchanged sentinel on stock Flutter. Only use this for shaders
+whose sampling fits inside the 24-pixel margin.
+[Upstream discussion #194832](https://github.com/flutter/flutter/issues/194832)
 
-### Beautiful user experiences
+### Keep frequently drawn meshes in GPU buffers
 
-We want to enable designers to deliver their full creative vision without being
-forced to water it down due to limitations of the underlying framework.
-Flutter's [layered architecture] gives you control over every pixel on the
-screen and its powerful compositing capabilities let you overlay and animate
-graphics, video, text, and controls without limitation. Flutter includes a full
-[set of widgets][widget catalog] that deliver pixel-perfect experiences whether
-you're building for iOS ([Cupertino]) or other platforms ([Material]), along with
-support for customizing or creating entirely new visual components.
+[The mesh cache](engine/src/flutter/impeller/display_list/dl_vertices_geometry.cc)
+lets Impeller reuse prepared vertex and index buffers when the same
+`ui.Vertices` object is drawn again. This saves the raster thread from
+converting the same colors and packing the same geometry every frame.
 
-<p align="center"><img src="https://github.com/flutter/website/blob/main/sites/docs/web/assets/images/docs/homepage/reflectly-hero-600px.png?raw=true" alt="Reflectly hero image"></p>
+The cache accepts colored triangle meshes with at least 128 vertices,
+no texture coordinates and `BlendMode.dst`. It keeps up to 32 entries and
+8 MiB of buffer data per rendering context. Recreating an identical
+`ui.Vertices` object every frame misses the cache.
 
-### Fast results
+## Measurements from the app
 
-Flutter is fast. It's powered by hardware-accelerated 2D graphics
-libraries like [Skia] (which underpins Chrome and Android) and
-[Impeller]. We architected Flutter to
-support glitch-free, jank-free graphics at the native speed of your device.
+These results come from the Flutter 3.50.0 release build used for the
+experiment on a OnePlus 6 running OpenGL ES. Both builds included line
+batching and clipped shader inputs. Only the mesh cache changed.
 
-Flutter code is powered by the world-class [Dart programming language], which enables
-compilation to 32-bit and 64-bit ARM machine code for iOS and Android,
-JavaScript and WebAssembly for the web, as well as Intel x64 and ARM
-for desktop devices.
+| Workload | Raster CPU per frame before | With mesh cache |
+| --- | ---: | ---: |
+| 20,000 vertices reused each frame | 2.92 ms | 1.87 ms |
+| 20,000 vertices recreated each frame | 3.28 ms | 3.17 ms |
+| *Fill up* illustration | 5.41 ms | 4.74 ms |
+| *Verge on* illustration | 5.44 ms | 4.84 ms |
 
-<p align="center"><img src="https://github.com/flutter/website/blob/main/sites/docs/web/assets/images/docs/homepage/dart-diagram-small.png?raw=true" alt="Dart diagram"></p>
+Each value is the median of four runs, with 60 warm-up frames and 300
+measured frames per run. Frame rates stayed near 58–60 fps on the 60 Hz
+display. These numbers measure raster-thread CPU time on that device.
+The current master branch, Metal and Vulkan need separate measurements.
 
-### Productive development
+## Build the fork
 
-Flutter offers [stateful hot reload][Hot reload], allowing you to make changes to your code
-and see the results instantly without restarting your app or losing its state.
+The commits on `master` sit on top of [flutter/flutter](https://github.com/flutter/flutter).
+To try them, follow the [engine setup guide](docs/engine/contributing/Setting-up-the-Engine-development-environment.md)
+and [build a local engine](docs/engine/contributing/Compiling-the-engine.md)
+from this checkout. Running the Flutter tool with its default downloaded
+engine will skip the local C++ changes.
 
-[![Hot reload animation][]][Hot reload]
-
-### Extensible and open model
-
-Flutter works with any development tool (or none at all), and also includes
-editor plug-ins for both [Visual Studio Code] and [IntelliJ / Android Studio].
-Flutter provides [tens of thousands of packages][Flutter packages] to speed your
-development, regardless of your target platform. And accessing other native code
-is easy, with support for both FFI ([on Android][Android FFI], [on iOS][iOS FFI],
-[on macOS][macOS FFI], [on Linux][Linux FFI], and [on Windows][Windows FFI]) as well as
-[platform-specific APIs][platform channels].
-
-Flutter is a fully open-source project, and we welcome contributions.
-Information on how to get started can be found in our
-[contributor guide](CONTRIBUTING.md).
-
-[flutter.dev]: https://flutter.dev
-[Discord instructions]: ./docs/contributing/Chat.md
-[Discord badge]: https://img.shields.io/discord/608014603317936148?logo=discord
-[Twitter handle]: https://img.shields.io/twitter/follow/flutterdev.svg?style=social&label=Follow
-[Twitter badge]: https://twitter.com/intent/follow?screen_name=flutterdev
-[BlueSky badge]: https://img.shields.io/badge/Bluesky-0285FF?logo=bluesky&logoColor=fff&label=Follow%20me%20on&color=0285FF
-[BlueSky handle]: https://bsky.app/profile/flutter.dev
-[layered architecture]: https://docs.flutter.dev/resources/inside-flutter
-[architectural overview]: https://docs.flutter.dev/resources/architectural-overview
-[widget catalog]: https://docs.flutter.dev/ui/widgets
-[Cupertino]: https://docs.flutter.dev/ui/widgets/cupertino
-[Material]: https://docs.flutter.dev/ui/widgets/material
-[Skia]: https://skia.org/
-[Dart programming language]: https://dart.dev/
-[Hot reload animation]: https://github.com/flutter/website/blob/main/sites/docs/web/assets/images/docs/tools/android-studio/hot-reload.gif?raw=true
-[Hot reload]: https://docs.flutter.dev/tools/hot-reload
-[Visual Studio Code]: https://marketplace.visualstudio.com/items?itemName=Dart-Code.flutter
-[IntelliJ / Android Studio]: https://plugins.jetbrains.com/plugin/9212-flutter
-[Flutter packages]: https://pub.dev/flutter
-[Android FFI]: https://docs.flutter.dev/platform-integration/android/c-interop
-[iOS FFI]: https://docs.flutter.dev/platform-integration/ios/c-interop
-[macOS FFI]: https://docs.flutter.dev/platform-integration/macos/c-interop
-[Linux FFI]: https://docs.flutter.dev/platform-integration/linux/building#integrate-with-linux
-[Windows FFI]: https://docs.flutter.dev/platform-integration/windows/building#integrating-with-windows
-[platform channels]: https://docs.flutter.dev/platform-integration/platform-channels
-[interop example]: https://github.com/flutter/flutter/tree/main/examples/platform_channel
-[Impeller]: https://docs.flutter.dev/perf/impeller
+[Flutter documentation](https://docs.flutter.dev/) · [License](LICENSE)
