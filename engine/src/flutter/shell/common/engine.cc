@@ -4,6 +4,7 @@
 
 #include "flutter/shell/common/engine.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -141,7 +142,21 @@ std::unique_ptr<Engine> Engine::Spawn(
   return result;
 }
 
+#if FML_OS_ANDROID && FLUTTER_RELEASE
+namespace {
+// A merge-after-launch engine owns a dedicated UI thread until the merge.
+// Keep its pending transfer on that thread and never share it across engines.
+thread_local Engine* pending_handoff = nullptr;
+}  // namespace
+
+Engine::~Engine() {
+  if (pending_handoff == this) {
+    pending_handoff = nullptr;
+  }
+}
+#else
 Engine::~Engine() = default;
+#endif
 
 fml::TaskRunnerAffineWeakPtr<Engine> Engine::GetWeakPtr() const {
   return weak_factory_.GetWeakPtr();
@@ -243,8 +258,17 @@ Engine::RunStatus Engine::Run(RunConfiguration configuration) {
     }
   };
 
-  if (settings_.merged_platform_ui_thread ==
-      Settings::MergedPlatformUIThread::kMergeAfterLaunch) {
+  bool defer_merge = false;
+#if FML_OS_ANDROID && FLUTTER_RELEASE
+  const auto& args = configuration.GetEntrypointArgs();
+  defer_merge =
+      settings_.merged_platform_ui_thread ==
+          Settings::MergedPlatformUIThread::kMergeAfterLaunch &&
+      !pending_handoff &&
+      std::find(args.begin(), args.end(), "--merge-after-render") != args.end();
+#endif
+  if (!defer_merge && settings_.merged_platform_ui_thread ==
+                          Settings::MergedPlatformUIThread::kMergeAfterLaunch) {
     // Queue a task to the UI task runner that sets the owner of the root
     // isolate.  This task runs after the thread merge and will therefore be
     // executed on the platform thread.  The task will run before any tasks
@@ -277,8 +301,8 @@ Engine::RunStatus Engine::Run(RunConfiguration configuration) {
     HandlePlatformMessage(std::move(service_id_message));
   }
 
-  if (settings_.merged_platform_ui_thread ==
-      Settings::MergedPlatformUIThread::kMergeAfterLaunch) {
+  if (!defer_merge && settings_.merged_platform_ui_thread ==
+                          Settings::MergedPlatformUIThread::kMergeAfterLaunch) {
     // Move the UI task runner to the platform thread.
     bool success = fml::MessageLoopTaskQueues::GetInstance()->Merge(
         task_runners_.GetPlatformTaskRunner()->GetTaskQueueId(),
@@ -289,6 +313,19 @@ Engine::RunStatus Engine::Run(RunConfiguration configuration) {
     }
   }
 
+#if FML_OS_ANDROID && FLUTTER_RELEASE
+  if (defer_merge) {
+    pending_handoff = this;
+    // A paused or headless launch may never submit a frame.
+    task_runners_.GetUITaskRunner()->PostDelayedTask(
+        [engine = GetWeakPtr()] {
+          if (engine && pending_handoff == engine.get()) {
+            engine->FinishStartupHandoff();
+          }
+        },
+        fml::TimeDelta::FromSeconds(2));
+  }
+#endif
   return Engine::RunStatus::Success;
 }
 
@@ -519,6 +556,31 @@ void Engine::OnAllViewsRendered() {
   animator_->OnAllViewsRendered();
 }
 
+#if FML_OS_ANDROID && FLUTTER_RELEASE
+void Engine::FinishStartupHandoff() {
+  pending_handoff = nullptr;
+  auto ui = task_runners_.GetUITaskRunner();
+  auto platform = task_runners_.GetPlatformTaskRunner();
+  // Transfer ownership at a task boundary, outside the Dart render callback.
+  ui->PostTask([engine = GetWeakPtr(), ui, platform] {
+    if (!engine || platform->RunsTasksOnCurrentThread()) {
+      return;
+    }
+    ui->PostTaskForTime(
+        [engine, platform] {
+          if (engine && platform->RunsTasksOnCurrentThread()) {
+            engine->runtime_controller_->SetRootIsolateOwnerToCurrentThread();
+          }
+        },
+        fml::TimePoint());
+    if (!fml::MessageLoopTaskQueues::GetInstance()->Merge(
+            platform->GetTaskQueueId(), ui->GetTaskQueueId())) {
+      FML_LOG(ERROR) << "Unable to merge the UI task runner after rendering";
+    }
+  });
+}
+#endif
+
 void Engine::Render(int64_t view_id,
                     std::unique_ptr<flutter::LayerTree> layer_tree,
                     float device_pixel_ratio) {
@@ -531,6 +593,11 @@ void Engine::Render(int64_t view_id,
     return;
   }
 
+#if FML_OS_ANDROID && FLUTTER_RELEASE
+  if (pending_handoff == this) {
+    FinishStartupHandoff();
+  }
+#endif
   animator_->Render(view_id, std::move(layer_tree), device_pixel_ratio);
 }
 

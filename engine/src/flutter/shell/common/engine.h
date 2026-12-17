@@ -1039,6 +1039,9 @@ class Engine final : public RuntimeDelegate {
   void FlushMicrotaskQueue();
 
  private:
+#if FML_OS_ANDROID && FLUTTER_RELEASE
+  void FinishStartupHandoff();
+#endif
   // |RuntimeDelegate|
   std::string DefaultRouteName() override;
 
