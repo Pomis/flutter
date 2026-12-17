@@ -72,7 +72,8 @@ PipelineCacheVK::PipelineCacheVK(std::shared_ptr<const Capabilities> caps,
   // The driver rejection path above also resets initialDataSize to zero.
   if (is_valid_ && cache_info.initialDataSize == 0u &&
       cache_directory_.is_valid() &&
-      std::string_view(vk_caps.GetPhysicalDeviceProperties().deviceName.data()) ==
+      std::string_view(
+          vk_caps.GetPhysicalDeviceProperties().deviceName.data()) ==
           "Mali-G52 MC2") {
     char model[PROP_VALUE_MAX] = {};
     __system_property_get("ro.product.model", model);
