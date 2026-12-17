@@ -4,6 +4,7 @@
 
 #include "impeller/entity/contents/filters/runtime_effect_filter_contents.h"
 
+#include <cmath>
 #include <cstring>
 #include <optional>
 
@@ -15,6 +16,38 @@
 #include "impeller/geometry/size.h"
 
 namespace impeller {
+
+extern thread_local bool g_blur_keeps_whole_input_grid;
+
+namespace {
+
+// A shader opts in to a clipped input by setting the two floats after its
+// size uniform to this value. The engine then rasterizes only the clipped
+// part of its input and writes that part's origin there, in the coordinates
+// FlutterFragCoord() would have without the opt-in. Engines without this
+// patch leave the value as it is, so the shader can tell the two apart.
+constexpr float kClippedInputSentinel = -1.0e9f;
+
+// Input rasterized around the clip. A shader may sample a little outside
+// the pixels it draws (the nav bar dots read the backdrop at each dot's
+// centre, which can lie just past the clip for a dot cut by the edge).
+constexpr Scalar kClippedInputSampleMargin = 24.0f;
+
+// Input blurred around that, so that a blur below the shader sees all the
+// content its kernel and the final bilinear lookup touch at the margin.
+constexpr Scalar kClippedInputBlurMargin = kClippedInputSampleMargin + 16.0f;
+
+bool WantsClippedInput(const std::shared_ptr<std::vector<uint8_t>>& uniforms) {
+  if (!uniforms || uniforms->size() < 4 * sizeof(float)) {
+    return false;
+  }
+  float marker[2];
+  memcpy(marker, uniforms->data() + 2 * sizeof(float), sizeof(marker));
+  return marker[0] == kClippedInputSentinel &&
+         marker[1] == kClippedInputSentinel;
+}
+
+}  // namespace
 
 void RuntimeEffectFilterContents::SetRuntimeStage(
     std::shared_ptr<RuntimeStage> runtime_stage) {
@@ -43,11 +76,27 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
     return std::nullopt;
   }
 
-  std::optional<Snapshot> input_snapshot =
-      inputs[0]->GetSnapshot("RuntimeEffectContents", renderer, entity);
+  // With the opt-in, only the part of the input under the clip is rendered
+  // (plus a margin for a blur below), instead of its whole extent: for a
+  // backdrop that is the whole screen. See flutter/flutter#194832.
+  const bool clipped_input =
+      coverage_hint.has_value() && WantsClippedInput(uniforms_);
+  std::optional<Rect> input_limit;
+  if (clipped_input) {
+    input_limit = coverage_hint->Expand(kClippedInputBlurMargin);
+  }
+  const bool previous_grid = g_blur_keeps_whole_input_grid;
+  g_blur_keeps_whole_input_grid = clipped_input;
+  std::optional<Snapshot> input_snapshot = inputs[0]->GetSnapshot(
+      "RuntimeEffectContents", renderer, entity, input_limit);
+  g_blur_keeps_whole_input_grid = previous_grid;
   if (!input_snapshot.has_value()) {
     return std::nullopt;
   }
+  // Where the shader's FlutterFragCoord() starts, in the coordinates it
+  // would have without the opt-in. Zero unless the input is clipped below.
+  Point clipped_input_origin;
+  bool clipped_input_written = false;
 
   std::optional<Rect> maybe_input_coverage = input_snapshot->GetCoverage();
   if (!maybe_input_coverage.has_value()) {
@@ -67,9 +116,9 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
   // rounding errors and add an offset. Said another way; ideally we would skip
   // this branch for the unit test `ComposePaintRuntimeOuter`, but do it for
   // `ComposeBackdropRuntimeOuterBlurInner`.
+  const Vector2 entity_offset =
+      Vector2(entity.GetTransform().m[12], entity.GetTransform().m[13]);
   if (input_snapshot->ShouldRasterizeForRuntimeEffects()) {
-    Vector2 entity_offset =
-        Vector2(entity.GetTransform().m[12], entity.GetTransform().m[13]);
     Matrix inverse = input_snapshot->transform.Invert();
     Quad quad = inverse.Transform(Quad{
         coverage.GetLeftTop(),     //
@@ -81,9 +130,37 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
     texture_contents.SetTexture(input_snapshot->texture);
     std::optional<Rect> bounds =
         Rect::MakePointBounds(quad.begin(), quad.end());
+    // With the opt-in, rasterize only the clip, on the same pixel grid as
+    // the full input (whole pixels from |entity_offset|), so every pixel
+    // under the clip gets the value it would have had.
+    std::optional<Rect> clipped_rect;
+    if (clipped_input) {
+      std::optional<Rect> limited =
+          coverage_hint->Expand(kClippedInputSampleMargin)
+              .Intersection(coverage);
+      if (limited.has_value() && !limited->IsEmpty()) {
+        Scalar left =
+            entity_offset.x + std::floor(limited->GetLeft() - entity_offset.x);
+        Scalar top =
+            entity_offset.y + std::floor(limited->GetTop() - entity_offset.y);
+        Scalar right =
+            entity_offset.x + std::ceil(limited->GetRight() - entity_offset.x);
+        Scalar bottom =
+            entity_offset.y + std::ceil(limited->GetBottom() - entity_offset.y);
+        clipped_rect = Rect::MakeLTRB(left, top, right, bottom);
+        Quad clipped_quad = inverse.Transform(Quad{
+            clipped_rect->GetLeftTop(),     //
+            clipped_rect->GetRightTop(),    //
+            clipped_rect->GetLeftBottom(),  //
+            clipped_rect->GetRightBottom()  //
+        });
+        bounds =
+            Rect::MakePointBounds(clipped_quad.begin(), clipped_quad.end());
+      }
+    }
     if (bounds.has_value()) {
       texture_contents.SetSourceRect(bounds.value());
-      texture_contents.SetDestinationRect(coverage);
+      texture_contents.SetDestinationRect(clipped_rect.value_or(coverage));
       texture_contents.SetStencilEnabled(false);
       texture_contents.SetSamplerDescriptor(input_snapshot->sampler_descriptor);
 
@@ -95,8 +172,11 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
                               const Entity& entity, RenderPass& pass) -> bool {
             return texture_contents.Render(renderer, entity, pass);
           },
-          [maybe_input_coverage,
-           entity_offset](const Entity& entity) -> std::optional<Rect> {
+          [maybe_input_coverage, entity_offset,
+           clipped_rect](const Entity& entity) -> std::optional<Rect> {
+            if (clipped_rect.has_value()) {
+              return clipped_rect;
+            }
             Rect coverage = maybe_input_coverage.value();
             // The LT values come from the offset of the clip rect, that creates
             // the clipping effect on the content that will be rendered from
@@ -122,6 +202,10 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
       if (!input_snapshot.has_value()) {
         return std::nullopt;
       }
+      if (clipped_rect.has_value()) {
+        clipped_input_origin = clipped_rect->GetOrigin() - entity_offset;
+        clipped_input_written = true;
+      }
     }
   }
 
@@ -143,16 +227,31 @@ std::optional<Entity> RuntimeEffectFilterContents::RenderFilter(
 
   Size size = Size(input_snapshot->texture->GetSize());
   memcpy(uniforms_->data(), &size, sizeof(Size));
+  std::shared_ptr<std::vector<uint8_t>> uniforms = uniforms_;
+  if (clipped_input) {
+    // A copy: the opt-in marker in the shared uniforms must survive for the
+    // next frame. An input that was not rasterized again starts at zero.
+    uniforms = std::make_shared<std::vector<uint8_t>>(*uniforms_);
+    if (!clipped_input_written) {
+      // Not rasterized again: the shader runs over the input snapshot as it
+      // is, whose texture may start inside the clip.
+      clipped_input_origin = Point(input_snapshot->transform.m[12],
+                                   input_snapshot->transform.m[13]) -
+                             entity_offset;
+    }
+    float origin[2] = {clipped_input_origin.x, clipped_input_origin.y};
+    memcpy(uniforms->data() + 2 * sizeof(float), origin, sizeof(origin));
+  }
 
   Matrix snapshot_transform = input_snapshot->transform;
   //----------------------------------------------------------------------------
   /// Create AnonymousContents for rendering.
   ///
-  RenderProc render_proc =
-      [snapshot_transform, input_snapshot, runtime_stage = runtime_stage_,
-       uniforms = uniforms_, texture_inputs = texture_input_copy](
-          const ContentContext& renderer, const Entity& entity,
-          RenderPass& pass) -> bool {
+  RenderProc render_proc = [snapshot_transform, input_snapshot,
+                            runtime_stage = runtime_stage_, uniforms = uniforms,
+                            texture_inputs = texture_input_copy](
+                               const ContentContext& renderer,
+                               const Entity& entity, RenderPass& pass) -> bool {
     FillRectGeometry geom(Rect::MakeSize(input_snapshot->texture->GetSize()));
     RuntimeEffectContents contents(&geom);
     contents.SetRuntimeStage(runtime_stage);

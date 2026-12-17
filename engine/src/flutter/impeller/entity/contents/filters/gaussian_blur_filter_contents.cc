@@ -20,6 +20,11 @@
 
 namespace impeller {
 
+// Set by RuntimeEffectFilterContents while it renders a clipped input for a
+// shader that opted in (see kClippedInputSentinel there). Other blurs keep
+// the grid they always had.
+thread_local bool g_blur_keeps_whole_input_grid = false;
+
 using GaussianBlurVertexShader = GaussianBlurPipeline::VertexShader;
 using GaussianBlurFragmentShader = GaussianBlurPipeline::FragmentShader;
 
@@ -307,10 +312,69 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
   //     .Contains(coverage_hint.value()))
 
   std::optional<Rect> snapshot_coverage = input_snapshot.GetCoverage();
-  if (input_snapshot.transform.Equals(snapshot_entity.GetTransform()) &&
+  // The downsample grid of the whole-input path below: cells of |divisor|
+  // source pixels starting |divisible_padding| before the input. Cutting
+  // out a region on that same grid gives every pixel of it the value the
+  // whole input would have given it, so trimming the input to the coverage
+  // hint changes how much is blurred but not what the blur looks like.
+  std::optional<Rect> grid_aligned_hint;
+  if (g_blur_keeps_whole_input_grid &&
+      input_snapshot.transform.Equals(snapshot_entity.GetTransform()) &&
       source_expanded_coverage_hint.has_value() &&
-      snapshot_coverage.has_value() &&
-      snapshot_coverage->Contains(source_expanded_coverage_hint.value())) {
+      snapshot_coverage.has_value() && padding.x > 0 && padding.y > 0) {
+    Scalar divisor = std::round(1.0f / desired_scalar);
+    Size padded_size = Rect::MakeSize(input_snapshot.texture->GetSize())
+                           .Expand(padding)
+                           .GetSize();
+    Vector2 grid_padding(
+        padding.x +
+            (CeilToDivisible(padded_size.width, divisor) - padded_size.width) /
+                2.0,
+        padding.y + (CeilToDivisible(padded_size.height, divisor) -
+                     padded_size.height) /
+                        2.0);
+    Point grid_origin = snapshot_coverage->GetOrigin() - grid_padding;
+    Point hint_lt = source_expanded_coverage_hint->GetLeftTop() - grid_origin;
+    Point hint_rb =
+        source_expanded_coverage_hint->GetRightBottom() - grid_origin;
+    if (hint_lt.x >= 0 && hint_lt.y >= 0) {
+      Scalar left = std::floor(hint_lt.x / divisor) * divisor;
+      Scalar top = std::floor(hint_lt.y / divisor) * divisor;
+      Scalar right = std::ceil(hint_rb.x / divisor) * divisor;
+      Scalar bottom = std::ceil(hint_rb.y / divisor) * divisor;
+      Rect aligned = Rect::MakeLTRB(left, top, right, bottom)
+                         .Shift(grid_origin.x, grid_origin.y);
+      if (snapshot_coverage->Contains(aligned)) {
+        grid_aligned_hint = aligned;
+      }
+    }
+  }
+  if (grid_aligned_hint.has_value()) {
+    Rect aligned_coverage_hint = grid_aligned_hint.value();
+    ISize source_size = ISize(aligned_coverage_hint.GetSize().width,
+                              aligned_coverage_hint.GetSize().height);
+    Vector2 downsampled_size = source_size * downsample_scalar;
+    ISize subpass_size =
+        ISize(std::round(downsampled_size.x), std::round(downsampled_size.y));
+    Vector2 effective_scalar = Vector2(subpass_size) / source_size;
+    Quad uvs = CalculateSnapshotUVs(input_snapshot, aligned_coverage_hint);
+    std::optional<Quad> uv_bounds;
+    if (source_bounds.has_value()) {
+      uv_bounds = MakeReferenceUVs(input_snapshot.GetCoverage().value(),
+                                   source_bounds.value());
+    }
+    return {
+        .subpass_size = subpass_size,
+        .uvs = uvs,
+        .uv_bounds = uv_bounds,
+        .effective_scalar = effective_scalar,
+        .transform = Matrix::MakeTranslation(
+            {aligned_coverage_hint.GetX(), aligned_coverage_hint.GetY(), 0})};
+  } else if (input_snapshot.transform.Equals(snapshot_entity.GetTransform()) &&
+             source_expanded_coverage_hint.has_value() &&
+             snapshot_coverage.has_value() &&
+             snapshot_coverage->Contains(
+                 source_expanded_coverage_hint.value())) {
     // If the snapshot's transform is the identity transform and we have
     // coverage hint that fits inside of the snapshots coverage that means the
     // coverage hint was ignored so we will trim out the area we are interested
